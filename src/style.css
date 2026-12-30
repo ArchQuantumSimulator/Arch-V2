@@ -458,7 +458,7 @@ th:first-child,td:first-child { text-align: left; color: var(--accent); }
   .run-row { display: grid; gap: 9px; }
   .run-row .spacer { display: none; }
   footer { flex-wrap: wrap; padding: 10px 0; }
-  #engine, footer .divider { display: none; }
+  footer .divider { display: none; }
   #active { max-width: 100%; }
   .edit-status, .chart-foot { padding: 0 13px; }
   .chart-foot { height: auto; padding-block: 5px; }

@@ -1,5 +1,5 @@
 // Circuit execution is independent of the UI and of the Python training project.
-function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", readout = "auto"}, onProgress) {
+function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", readout = "auto"}, onProgress,schedule) {
   const started = performance.now();
   const {n} = program;
   const ops = program.ops;
@@ -31,14 +31,16 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
   // Mulberry32 with an explicit unsigned seed, independent of browser randomness.
   function random() {
     seed = (seed + 0x6D2B79F5) >>> 0;
-    let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-    x ^= x + Math.imul(x ^ (x >>> 7), 61 | x);
-    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+    return sampleRandom(seed);
   }
 
   // Draw an exact binomial split. Geometric gaps skip long deterministic
   // stretches without dropping the low-probability branch.
   function splitShots(count, zero, one) {
+    if (count === 1) {
+      seed = (seed+0x6D2B79F5) >>> 0;
+      return 1-singleBit(seed,zero,one);
+    }
     if (!count || !zero) return 0;
     if (!one) return count;
     const p = Math.min(zero, one)/(zero+one);
@@ -75,7 +77,7 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
   }
 
   const batch = ops.flatMap(primitives);
-  const {bloch,wire,decoder,prefix} = model.forward(n,batch,mode,(fraction,label) => {
+  const {bloch,wire,decoder,prefix,projected,amplitudes} = model.forward(n,batch,mode,(fraction,label) => {
     status = label;
     const amount = Math.round(100*fraction);
     report(amount,amount !== done);
@@ -99,7 +101,10 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
   let outcomes = 0, mostFrequent = {bits:"",count:0,ties:0};
   function observe(word,count) {
     if (count > mostFrequent.count) mostFrequent = {bits:word,count,ties:1};
-    else if (count === mostFrequent.count) mostFrequent.ties++;
+    else if (count === mostFrequent.count) {
+      mostFrequent.ties++;
+      if (word < mostFrequent.bits) mostFrequent.bits = word;
+    }
   }
   // Each completed word is visited once with its entire shot count.
   // Log probabilities preserve ordering below the floating-point range.
@@ -119,54 +124,81 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
   // Count those decisions separately from complete bitstrings at the leaves.
   samplingBit = 1;
   begin("sampling",shots*n);
-  const stack = [{i:0, count:shots, logP:0}];
-  while (stack.length) {
-    const {i, count, logP, bit} = stack.pop();
-    if (i) bits[wire[i-1]] = bit;
-    if (i === n) {
-      const row = {bits:bits.join(""), p:Math.exp(logP), logP, count};
-      if (histogram) row.classical = readBits.map(q => bits[q]).join("");
-      if (count) {
-        outcomes++;
-        if (histogram) histogram.set(row.classical,(histogram.get(row.classical) || 0)+count);
-        else observe(row.bits,count);
+  function record(word,count,logP) {
+    const row = {bits:word, p:Math.exp(logP), logP, count};
+    if (histogram) row.classical = readBits.map(q => word[q]).join("");
+    if (count) {
+      outcomes++;
+      if (histogram) histogram.set(row.classical,(histogram.get(row.classical) || 0)+count);
+      else observe(row.bits,count);
+    }
+    if (enumerate) rows.push(row);
+    else if (count) retain(rows,row,"logP");
+    completedShots += count;
+    states = outcomes;
+    if ((states & 255) === 0) report(done);
+  }
+  // Keep small batches local when worker initialization dominates.
+  const parallel = schedule && !enumerate && shots > 1 && n*shots >= 8192;
+  function* traverse() {
+    const stack = [{i:0, count:shots, logP:0}];
+    while (stack.length) {
+      const {i, count, logP, bit} = stack.pop();
+      if (i) bits[wire[i-1]] = bit;
+      if (i === n) {
+        record(bits.join(""),count,logP);
+        continue;
       }
-      if (enumerate) rows.push(row);
-      else if (count) retain(rows,row,"logP");
-      completedShots += count;
-      states = outcomes;
-      if ((states & 255) === 0) report(done);
-      continue;
-    }
-    const {p,one} = next(i,bits,bit);
-    samplingBit = i+1;
-    const zeros = splitShots(count,p,one);
-    done += count;
-    if (count && (i & 63) === 0) report(done);
-    if (enumerate || count > zeros) {
-      stack.push({i:i+1,bit:1,count:count-zeros,logP:logP+(p < one ? Math.log1p(-p) : Math.log(one))});
-    }
-    if (enumerate || zeros) stack.push({i:i+1,bit:0,count:zeros,logP:logP+(one < p ? Math.log1p(-one) : Math.log(p))});
-  }
-  report(total,true);
-  begin("results",histogram?.size ?? rows.length);
-  if (enumerate) rows.sort((a,b) => a.bits < b.bits ? -1 : 1);
-  let measurements = null;
-  if (histogram) {
-    measurements = [];
-    for (const [bits,count] of histogram) {
-      observe(bits,count);
-      if (enumerate) measurements.push({bits,count});
-      else retain(measurements,{bits,count},"count");
-      if ((++done & 255) === 0) report(done);
+      // Send only independent tails that cost more than rebuilding their
+      // prefix. Everything else continues on the shared traversal.
+      if (parallel && count === 1 && i*2 < n) {
+        yield {start:bits.slice(0,i).join(""),seed,logP};
+        seed = (seed+Math.imul(n-i,0x6D2B79F5)) >>> 0;
+        continue;
+      }
+      const {p,one} = next(i,bits,bit);
+      samplingBit = i+1;
+      const zeros = splitShots(count,p,one);
+      done += count;
+      if (count && (i & 63) === 0) report(done);
+      if (enumerate || count > zeros) {
+        stack.push({i:i+1,bit:1,count:count-zeros,logP:logP+(p < one ? Math.log1p(-p) : Math.log(one))});
+      }
+      if (enumerate || zeros) stack.push({i:i+1,bit:0,count:zeros,logP:logP+(one < p ? Math.log1p(-one) : Math.log(p))});
     }
   }
-  const otherShots = shots-rows.reduce((sum,row) => sum+row.count,0);
-  report(total,true);
-  return {rows, measurements, measurementOutcomes:histogram?.size, mostFrequent,
-          bloch, shots, outcomes, otherShots, mode, inferenceMs,
-          distribution:{decoder,wire,readBits,prefix},
-          complete:enumerate, runtime:performance.now()-started};
+  const iterator = traverse();
+  if (parallel) {
+    return schedule({decoder,prefix,wire},iterator,({bits,logP,decisions}) => {
+      done += decisions;
+      record(bits,1,logP);
+      report(done);
+    }).then(finish);
+  }
+  iterator.next();
+  return finish();
+
+  function finish() {
+    report(total,true);
+    begin("results",histogram?.size ?? rows.length);
+    if (enumerate) rows.sort((a,b) => a.bits < b.bits ? -1 : 1);
+    let measurements = null;
+    if (histogram) {
+      measurements = [];
+      for (const [bits,count] of histogram) {
+        observe(bits,count);
+        if (enumerate) measurements.push({bits,count});
+        else retain(measurements,{bits,count},"count");
+        if ((++done & 255) === 0) report(done);
+      }
+    }
+    const otherShots = shots-rows.reduce((sum,row) => sum+row.count,0);
+    report(total,true);
+    return {rows, measurements, measurementOutcomes:histogram?.size, mostFrequent,
+            bloch, shots, outcomes, otherShots, mode, inferenceMs, projected, amplitudes,
+            distribution:{decoder,wire,readBits,prefix},
+            complete:enumerate, runtime:performance.now()-started};
+  }
 }
 
 // Any basis word can be scored from the same neural pass, even if no shot
@@ -185,46 +217,143 @@ function predictWord({decoder,wire,readBits,prefix},bits,count = 0) {
 }
 
 
-// Both learned heads receive the same prior for a given prefix. Keep both
-// sides of each conditional split until the sampler assigns the shots.
-function measurementCursor({decoder,prefix}) {
-  const step = prefix && prefixDecoder(prefix), signs = new Float64Array(decoder.length);
-  const bound = v => v/Math.max(1,Math.abs(v));
-  return function next(i,bits,previous) {
-    const {base,inputs,neural,z,terms,history,transverse} = decoder[i];
-    if (base) return base;
-    const {prior,previous:before,signal} = history;
-    const sign = signs[i] = prior === undefined ? 1 : signs[prior]*(+bits[prior] ? -1 : 1);
-    let mean = 0;
-    for (const {parent,weight,covariance,parentZ} of inputs) {
-      const bit = +bits[parent] ? -1 : 1;
-      mean += weight*bound(z+covariance/(bit+parentZ));
-    }
-    if (!inputs.length) mean = z;
-    // Resolve the feedback corrections using the two actual outcomes of
-    // each contributing gate. Both parents can be anywhere in the prefix.
-    let sum=0, total=0;
-    for (const {a,b,za,zb,ab,ac,bc,abc,confidence} of terms) {
-      const s = +bits[a] ? -1 : 1, t = +bits[b] ? -1 : 1;
-      const mass = 1+s*za+t*zb+s*t*ab;
-      if (mass>0) {
-        sum+=confidence*bound((z+s*ac+t*bc+s*t*abc)/mass);
-        total+=confidence;
+// All shots use the same projected overlap matrices. Keep one copy per
+// worker and reuse its two-lane scratch vector across the neural batch.
+function projectionKernel(decoder) {
+  if (!acceleratedPrefix.module || !decoder.some(row => row.psi)) return;
+  const wasm = new WebAssembly.Instance(acceleratedPrefix.module,{math:{exp:Math.exp}}).exports;
+  const start = wasm.__heap_base.value;
+  const offsets = new Array(decoder.length);
+  let offset = start, size = 0;
+  for (const [i,row] of decoder.entries()) if (row.psi) {
+    offsets[i] = offset;
+    offset += row.effect.byteLength;
+    size = Math.max(size,row.psi.length);
+  }
+  const end = offset+8*size;
+  if (end > 2**32) return;
+  const pages = Math.ceil((end-wasm.memory.buffer.byteLength)/65536);
+  if (pages > 0) {
+    try { wasm.memory.grow(pages); }
+    catch (error) { if (error instanceof RangeError) return; throw error; }
+  }
+  const data = new Float64Array(wasm.memory.buffer);
+  for (const [i,row] of decoder.entries()) if (row.psi) data.set(row.effect,offsets[i]/8);
+  const vector = new Float64Array(wasm.memory.buffer,offset,size);
+  return (i,v) => {
+    vector.set(v);
+    wasm.masses(offset,v.length,offsets[i]);
+    return vector;
+  };
+}
+
+function measurementCursor({decoder,prefix},batched = false,masses) {
+  const step = !batched && prefix && prefixDecoder(prefix);
+  if (!batched && prefix) masses = projectionKernel(decoder);
+  const offsets = new Float64Array(decoder.length), paths = new Array(decoder.length);
+  const tmp = new Float64Array(8);
+  function apply(out,m,x,d) {
+    for (let i = 0; i < d; i++) {
+      let re = 0, im = 0;
+      for (let j = 0; j < d; j++) {
+        const k = 2*(i*d+j);
+        re += m[k]*x[2*j]-m[k+1]*x[2*j+1];
+        im += m[k]*x[2*j+1]+m[k+1]*x[2*j];
       }
+      out[2*i] = re;
+      out[2*i+1] = im;
     }
-    // The prefix sign adds a signal even when each pair on its own
-    // carries no information. Do not count a known parent twice.
-    if (prior !== undefined && decoder[prior].history.prior !== undefined &&
-        Math.abs(before)<1) {
-      const shift = (1-mean*mean)*(signal-z*before)/(sign+before);
-      mean = bound(mean+shift);
+  }
+  function mass(m,effect,x,out,d) {
+    apply(out,m,x,d);
+    apply(tmp,effect,out,d);
+    let sum = 0, norm = 0;
+    for (let j = 0; j < 2*d; j++) {
+      sum += out[j]*tmp[j];
+      norm += out[j]*out[j];
     }
-    const norm = Math.max(1,total);
-    mean = bound((sum+(norm-total)*mean)/norm);
-    const minority = Math.max((1-Math.abs(mean))/2,prior === undefined ? transverse : 0);
-    const p = mean < 0 ? minority : 1-minority;
-    const one = mean < 0 ? 1-minority : minority;
-    return readoutBit(neural,p,one,step(i,previous,p,one));
+    if (norm) {
+      const scale = 1/Math.sqrt(norm);
+      for (let j = 0; j < 2*d; j++) out[j] *= scale;
+    }
+    return Math.max(0,sum);
+  }
+  const start = new Float64Array([1,0,0,0,0,0,0,0]);
+  let v;
+  return function next(i,bits,previous) {
+    const row = decoder[i], prev = row.previous;
+    if (row.base) return row.base;
+    let zero = 0, one = 0;
+    if (row.data) {
+      const {data,step} = row;
+      const at = offsets[i] = prev === undefined ? 0 : offsets[prev]+2*step*(+bits[prev]);
+      for (let j = at; j < at+step; j++) {
+        zero += data[j]*data[j];
+        one += data[j+step]*data[j+step];
+      }
+    } else if (row.maps) {
+      const {maps,effect,d} = row;
+      const input = prev === undefined ? start : paths[prev][+bits[prev]];
+      const children = paths[i] ??= [new Float64Array(2*d),new Float64Array(2*d)];
+      zero = mass(maps[0],effect,input,children[0],d);
+      one = mass(maps[1],effect,input,children[1],d);
+    } else {
+      const {weights,psi,effect:g} = row;
+      v ??= new Float64Array(2*weights.length);
+      if (prev !== undefined) {
+        const parent = paths[prev], before = decoder[prev].psi;
+        const child = paths[i] ??= new Float64Array(weights.length);
+        let largest = 0;
+        for (let a = 0, b = 2*(+bits[prev]); a < parent.length; a += 2, b += 4) {
+          const re = parent[a]*before[b]-parent[a+1]*before[b+1];
+          const im = parent[a]*before[b+1]+parent[a+1]*before[b];
+          child[a] = re;
+          child[a+1] = im;
+          largest = Math.max(largest,re*re+im*im);
+        }
+        const scale = Math.max(1e-12,Math.sqrt(largest));
+        for (let a = 0; a < child.length; a++) child[a] /= scale;
+      } else paths[i] = weights;
+      const L = paths[i];
+      for (let a = 0, b = 0; a < L.length; a += 2, b += 4) {
+        const re = L[a], im = L[a+1];
+        v[b] = re*psi[b]-im*psi[b+1];
+        v[b+1] = re*psi[b+1]+im*psi[b];
+        v[b+2] = re*psi[b+2]-im*psi[b+3];
+        v[b+3] = re*psi[b+3]+im*psi[b+2];
+      }
+      if (masses) {
+        const norm = masses(i,v);
+        zero = norm[0];
+        one = norm[1];
+      } else {
+        // Evaluate both quadratic forms. Each Hermitian conjugate pair
+        // contributes twice its real part.
+        let t = 0;
+        for (let a = 0; a < v.length; a += 4) {
+          const ar = v[a], ai = v[a+1], br = v[a+2], bi = v[a+3];
+          zero += g[t]*(ar*ar+ai*ai);
+          one += g[t]*(br*br+bi*bi);
+          t += 2;
+          let z = 0, o = 0;
+          for (let b = a+4; b < v.length; b += 4) {
+            const r = g[t++], s = g[t++];
+            z += r*(ar*v[b]+ai*v[b+1])-s*(ar*v[b+1]-ai*v[b]);
+            o += r*(br*v[b+2]+bi*v[b+3])-s*(br*v[b+3]-bi*v[b+2]);
+          }
+          zero += 2*z;
+          one += 2*o;
+        }
+      }
+      zero = Math.max(1e-12,zero);
+      one = Math.max(1e-12,one);
+    }
+    const sum = zero+one;
+    if (!Number.isFinite(sum)) throw Error("Non-finite neural measurement.");
+    // A zero-mass prefix can only occur in an indexed or exhaustive check.
+    // Its descendants already carry log mass -Infinity.
+    const p = sum ? zero/sum : .5, q = sum ? one/sum : .5;
+    return batched ? {p,one:q} : readoutBit(row.neural,p,q,step(i,previous,p,q));
   };
 }
 
@@ -235,4 +364,134 @@ function decimalPrediction(logValue) {
   if (logValue >= Math.log(2**-1022)) return String(Math.exp(logValue));
   const exponent = Math.floor(logValue/Math.LN10);
   return Math.exp(logValue-exponent*Math.LN10)+"e"+exponent;
+}
+
+// A prefix with a single shot has exactly one continuation. Every bit
+// reserves one Mulberry32 draw, so worker order cannot change the seed.
+function continueShots({decoder,prefix,wire}) {
+  const batch = prefix && acceleratedPrefix(prefix,4);
+  const masses = batch && projectionKernel(decoder);
+  const states = Array.from({length:batch ? 4 : 1}, () => ({
+    bits:new Array(wire.length), measure:measurementCursor({decoder,prefix},!!batch,masses)
+  }));
+  const logs = new Float64Array(8);
+  return jobs => {
+    const rows = [];
+    for (let first = 0; first < jobs.length; first += states.length) {
+      const count = Math.min(jobs.length-first,states.length);
+      for (let b=0; b<count; b++) Object.assign(states[b],jobs[first+b]);
+      for (let i = 0; i < wire.length; i++) {
+        let previous = 0;
+        for (let b=0; b<count; b++) {
+          const s = states[b], prev = i && s.bits[wire[i-1]];
+          const {p,one} = s.measure(i,s.bits,prev);
+          s.p = p; s.one = one;
+          if (batch) {
+            previous |= prev << b;
+            logs[2*b] = Math.log(p || Number.MIN_VALUE);
+            logs[2*b+1] = Math.log(one || Number.MIN_VALUE);
+          }
+        }
+        const odds = batch && batch(i,previous,logs);
+        for (let b=0; b<count; b++) {
+          const s = states[b];
+          if (i < s.start.length) {
+            s.bits[wire[i]] = +s.start[i];
+            continue;
+          }
+          const {p,one} = batch ? readoutBit(decoder[i].neural,s.p,s.one,odds[b]) : s;
+          s.seed = (s.seed+0x6D2B79F5) >>> 0;
+          const bit = singleBit(s.seed,p,one);
+          s.bits[wire[i]] = bit;
+          s.logP += bit ? (p < one ? Math.log1p(-p) : Math.log(one)) :
+            (one < p ? Math.log1p(-one) : Math.log(p));
+        }
+      }
+      for (let b=0; b<count; b++) {
+        const {bits,logP,start} = states[b];
+        rows.push({bits:bits.join(""),logP,decisions:wire.length-start.length});
+      }
+    }
+    return rows;
+  };
+}
+
+function sampleRandom(seed) {
+  let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  x ^= x + Math.imul(x ^ (x >>> 7), 61 | x);
+  return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+}
+
+function singleBit(seed,zero,one) {
+  const minority = sampleRandom(seed) < Math.min(zero,one)/(zero+one);
+  return +(minority !== (zero <= one));
+}
+
+// Dispatch work lazily. Each helper owns its causal cache. Completed
+// results are merged immediately, without a second list of all outcomes.
+async function parallelShots(context,iterator,accept) {
+  const threads = navigator.hardwareConcurrency || 1;
+  const pool = [];
+  // A worker opened from file:// has an opaque origin. It must create
+  // its own child URL so that nested workers can also run offline.
+  const source = [gelu,readoutBit,prefixKernel,acceleratedPrefix,prefixDecoder,projectionKernel,measurementCursor,
+    sampleRandom,singleBit,continueShots].map(fn => fn.toString()).join("\n");
+  const url = URL.createObjectURL(new Blob([source, `
+    let complete;
+    onmessage = ({data}) => {
+      try {
+        if (data.context) complete = continueShots(data.context);
+        else postMessage(complete(data.jobs));
+      } catch (error) { postMessage({error:error.message}); }
+    };`],{type:"text/javascript"}));
+  let local;
+  function take() {
+    const jobs = [];
+    for (let i = 0; i < 16; i++) {
+      const item = iterator.next();
+      if (item.done) break;
+      jobs.push(item.value);
+    }
+    return jobs;
+  }
+  async function lane(batch) {
+    let helper;
+    try {
+      helper = new Worker(url);
+      pool.push(helper);
+      helper.postMessage({context});
+    } catch {
+      helper = null;
+    }
+    while (batch.length) {
+      let completed;
+      if (helper) {
+        try {
+          completed = await new Promise((resolve,reject) => {
+            helper.onmessage = ({data}) => data.error ? reject(Error(data.error)) : resolve(data);
+            helper.onerror = e => { e.preventDefault(); reject(Error(e.message)); };
+            helper.postMessage({jobs:batch});
+          });
+        } catch {
+          helper.terminate();
+          helper = null;
+        }
+      }
+      if (!helper) completed = (local ??= continueShots(context))(batch);
+      for (const row of completed) accept(row);
+      batch = take();
+    }
+  }
+  try {
+    const pending = [];
+    for (let i = 0; i < threads; i++) {
+      const batch = take();
+      if (!batch.length) break;
+      pending.push(lane(batch));
+    }
+    await Promise.all(pending);
+  } finally {
+    for (const helper of pool) helper.terminate();
+    URL.revokeObjectURL(url);
+  }
 }

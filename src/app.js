@@ -257,13 +257,19 @@ const workerURL = URL.createObjectURL(new Blob([`"use strict";
   ${acceleratedPrefix.toString()}
   ${prefixDecoder.toString()}
   ${createModel.toString()}
+  ${projectionKernel.toString()}
   ${measurementCursor.toString()}
+  ${sampleRandom.toString()}
+  ${singleBit.toString()}
+  ${continueShots.toString()}
+  ${parallelShots.toString()}
   ${simulate.toString()}
   let model;
-  onmessage = ({data}) => {
+  onmessage = async ({data}) => {
     try {
       if (data.pack) model = createModel(data.pack);
-      const {distribution,...result} = simulate(model, data.program, data.settings, progress => postMessage({progress}));
+      const {distribution,...result} = await simulate(model, data.program, data.settings, progress => postMessage({progress}),
+        typeof Worker !== "undefined" && navigator.hardwareConcurrency > 1 ? parallelShots : null);
       postMessage({result});
     } catch (error) { postMessage({error: error.message}); }
   };`],{type:"text/javascript"}));
@@ -318,6 +324,8 @@ function cancel() {
 }
 function clearResult(message = "") {
   result = null;
+  $("engine").textContent = "Neural network";
+  $("engine").removeAttribute("title");
   $("notice").textContent = message;
   $("chartPages").hidden = true;
   $("earlierBars").onclick = $("laterBars").onclick = null;
@@ -343,6 +351,15 @@ function drawResult() {
   if (["count","classical"].includes($("metric").value)) {
     $("metric").value = result.measurements ? "classical" : "count";
   }
+  const {projected,amplitudes} = result;
+  $("engine").textContent = projected ? "Neural · direct projection" :
+    amplitudes ? "Neural · gate amplitudes" : "Neural · gate sweep";
+  $("engine").title = [
+    projected && number(projected)+" wires use the checkpoint’s direct projection. Its circuit accuracy can be low.",
+    amplitudes && number(amplitudes)+" wires use complete amplitudes from learned gate matrices.",
+    program.n-projected-amplitudes && number(program.n-projected-amplitudes)+" wires use an ordered sweep of learned gates.",
+    "Every bit uses the full neural prefix decoder.",
+  ].filter(Boolean).join(" ");
   showShots(result);
   drawChart(result);
   drawSphere(result);
@@ -487,7 +504,7 @@ function preview() {
     $("summary").textContent = "";
     $("valid").textContent = error.message;
   }
-  $("engine").textContent = settings.mode === "raw" ? "Neural network · raw" : "Neural network";
+  if (!result) $("engine").textContent = "Neural network";
   $("cursor").hidden = !!issue;
   $("valid").classList.toggle("error",!!issue);
   $("run").disabled = !program || !active;
@@ -577,7 +594,7 @@ $("add").onclick = () => {
 $("settings").onclick = () => {
   dialog("Run settings",`<form id="config">
     <label>Gate prediction<select id="mode"><option value="learned">Neural · orthonormalized</option><option value="raw">Neural · raw operators</option></select></label>
-    <p>Both modes run the full circuit through the network once. Orthonormalization stabilizes the predicted local operators. Raw mode uses them directly.</p>
+    <p>Both settings use the same circuit pass and full-prefix decoder. This option controls how the learned gate matrices are composed. Direct projection always uses the original hidden activations.</p>
     <p>All shots count. The chart and CSV keep up to 32 observed states with the highest predicted probabilities. Their original probabilities and magnitudes stay unchanged.</p>
     <label>Sampling seed<input id="seed" type="number" step="1" value="${settings.seed}" required></label>
     <button class="primary">Apply settings</button></form>`);
@@ -604,7 +621,7 @@ $("guide").onclick = () => {
     <p>The header sets the version. Use the 3.0 GHZ example for typed registers, controls and loops. Single-bit if / else gates use deferred measurement as in the teleportation example. The diagram and estimated Bloch vectors describe the circuit before final measurement. General classical programs, wire reuse after measurement and hardware timing are outside this subset.</p>
     <h3>Neural execution</h3>
     <p>The chart and CSV keep the 32 observed basis states with the highest predicted probabilities. Magnitude is the square root of that probability. Each value keeps its original scale. The shot summary includes every shot. Classical shots groups all measurements before showing the 32 most frequent classical results.</p>
-    <p>The network encodes the circuit once. Each measurement uses the entire prefix of bits already drawn and all circuit wires. Shots with the same prefix share a prediction. The two input probabilities are estimates and can miss correlations on complex circuits. Stop cancels a run.</p>
+    <p>The network encodes the circuit once. Each measurement uses the entire prefix of bits already drawn and all circuit wires. Shots with the same prefix share a prediction. The footer identifies how the network produced the measurement inputs. Gate sweeps compose the learned operators in wire order. Gate amplitudes retain every complex weight for a connected group. Direct projection uses both complex output heads for large groups. Its predictions can differ substantially from the ideal circuit. Stop cancels a run.</p>
     <p>Weights, source and history stay in this browser when storage is available. Save QASM and export weights for portable copies.</p>`);
 };
 function exportCSV() {
@@ -625,6 +642,7 @@ function states(bits = "") {
     <input id="filter" type="search" placeholder="Filter bits" aria-label="Filter bits" value="${bits}">
     <button class="outline" id="saveCSV" title="Download the ranked basis states">${icon("download")} Basis CSV</button></div>
     <p>${summary} · ${data.length} of ${number(total)} observed · ${number(otherShots)} shots outside this list</p>
+    <p>${escapeHTML($("engine").title)}</p>
     <div class="table-list"><table>
     <thead><tr><th>${classical ? "Readout" : "State"}</th>${mapped ? "<th>Readout</th>" : ""}<th>Shots</th>
     ${classical ? "" : "<th>Predicted probability</th><th>Magnitude</th><th>ln P</th>"}</tr></thead>

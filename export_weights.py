@@ -48,6 +48,11 @@ def compile_weights(state, frequencies, progress, label):
     blocks = sum(k.startswith("readout_blocks.") and k.endswith(".qkv.weight") for k in state)
     if not blocks:
         raise ValueError("This checkpoint lacks the causal measurement decoder")
+    if "branch_w_head.2.bias" not in state or "spinor_head.2.bias" not in state:
+        raise ValueError("This checkpoint lacks the neural readout projection")
+    components = state["branch_w_head.2.bias"].numel() // 2
+    if not components:
+        raise ValueError("The neural readout projection is empty")
     for key, size in [("ket0_state", dim), ("pos_scale", 1), ("neural_readout_scale", 1),
                       ("obs_residual_scale", 1), ("bit_bos", dim), ("bit_emb.weight", 2*dim),
                       ("causal_readout_scale", 1)]:
@@ -61,6 +66,9 @@ def compile_weights(state, frequencies, progress, label):
         "mat_1q": (64, dim), "mat_2q": (256, dim),
         "op_1q.0": (width, 3*dim), "op_1q.2": (2*dim, width),
         "op_2q.0": (width, 5*dim), "op_2q.2": (4*dim, width),
+        "ln_spinor": (dim,),
+        "spinor_head.0": (width, dim), "spinor_head.2": (4*components, width),
+        "branch_w_head.0": (width, dim), "branch_w_head.2": (2*components, width),
         "readout_mlp.0": (dim+2,), "readout_mlp.1": (width, dim+2),
         "readout_mlp.3": (2, width),
         "branch_in_proj": (dim, 2), "readout_norm": (dim,), "readout_head": (2, dim),
@@ -88,7 +96,7 @@ def compile_weights(state, frequencies, progress, label):
             raise ValueError(f"Incompatible layer {key}")
         network[key] = {"weight": _pack(w), "bias": _pack(b)}
     result = {
-        "format": "arch-v2-neural-3",
+        "format": "arch-v2-neural-4",
         "label": label[:120],
         "epoch": int(progress.get("epoch", 0)),
         "step": int(progress.get("global_step", 0)),
@@ -98,6 +106,7 @@ def compile_weights(state, frequencies, progress, label):
         "attentionHeads": heads,
         "mixers": mixers,
         "readoutBlocks": blocks,
+        "components": components,
         "network": network,
         "heads": [],
     }
