@@ -251,6 +251,8 @@ readFile("weightFile", async file => {
 
 // Serialize only our own functions. QASM and weight data always travel as data.
 const workerURL = URL.createObjectURL(new Blob([`"use strict";
+  ${gelu.toString()}
+  ${readoutBit.toString()}
   ${createModel.toString()}
   ${conditionalProbabilities.toString()}
   ${simulate.toString()}
@@ -606,7 +608,7 @@ $("guide").onclick = () => {
     <p>The header sets the version. Use the 3.0 GHZ example for typed registers, controls and loops. Single-bit if / else gates use deferred measurement as in the teleportation example. The diagram and estimated Bloch vectors describe the circuit before final measurement. General classical programs, wire reuse after measurement and hardware timing are outside this subset.</p>
     <h3>Neural execution</h3>
     <p>Shots count observations. When every result occurs once, select Magnitude to compare the square roots of the predicted probabilities. The range covers all listed states. Page through the chart or choose View states → All states to look up any bitstring. Point to a numbered bar for its full bitstring.</p>
-    <p>One local neural pass predicts the whole circuit. All shots reuse its conditional probabilities. These estimates can miss correlations across several wires. The model does not output complex amplitudes or phases. Stop cancels a running job.</p>
+    <p>The network processes the circuit once. The measurement head uses the bits already drawn to predict the next bit. Shots that share those bits reuse the prediction. The estimates can miss correlations across several wires. Stop cancels a running job.</p>
     <p>Weights, source and history stay in this browser when storage is available. Save QASM and export weights for portable copies.</p>`);
 };
 function exportCSV() {

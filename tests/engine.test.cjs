@@ -1,7 +1,7 @@
 // Run with node --test tests/engine.test.cjs (Node 20+), no dependencies.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const {readFileSync} = require("node:fs");
+const {existsSync,readFileSync} = require("node:fs");
 const {join} = require("node:path");
 const vm = require("node:vm");
 
@@ -119,6 +119,101 @@ test("nonadjacent learned gates on disjoint pairs agree with independent dense p
   }
 });
 
+test("native neural readout preserves interference across entangle and uncompute", () => {
+  for (const mode of ["learned","raw"]) {
+    for (const [n,phase] of [[3,0],[3,Math.PI/3],[3,Math.PI],[4,0],[20,Math.PI/3],[100,0]]) {
+      const gates = Array.from({length:n-1},(_,i) => `cx q[${i}],q[${i+1}];`);
+      const turn = phase ? `rz(${phase}) q[${n-1}];` : "";
+      const circuit = QASM.parse(`OPENQASM 3; qubit[${n}] q; h q[0];
+        ${gates.join(" ")} ${turn} ${gates.reverse().join(" ")} h q[0];`);
+      const result = simulate(model,circuit,{mode,shots:4096});
+      const expected = Math.cos(phase/2)**2;
+      const zeros = "0".repeat(n), flipped = "1"+zeros.slice(1);
+      close(predictWord(result.distribution,zeros).p,expected);
+      close(predictWord(result.distribution,flipped).p,1-expected);
+      close(result.bloch[0][2],Math.cos(phase));
+      close(result.bloch[0][1],-Math.sin(phase));
+      assert.equal(result.rows.reduce((sum,row) => sum+row.count,0),4096);
+      if (!phase || phase === Math.PI) {
+        assert.equal(result.rows.length,1);
+        assert.equal(result.rows[0].bits,phase ? flipped : zeros);
+      }
+    }
+  }
+});
+
+test("returning to a nonadjacent pair respects reversed operands and intervening rotations", () => {
+  const circuit = QASM.parse(`qreg q[4]; h q[3]; cx q[3],q[0]; h q[2];
+    cz q[2],q[0]; rz(.2) q[0]; rx(.37) q[2]; x q[1];
+    cz q[0],q[2]; h q[2]; cx q[3],q[0]; h q[3];`);
+  const expected = dense(circuit,"learned");
+  const {rows} = simulate(model,circuit,{readout:"all"});
+  for (const [i,[re,im]] of expected.entries()) close(rows[i].p,re*re+im*im);
+});
+
+test("readout preserves multi-wire interference and reordered measurements", () => {
+  const program = QASM.parse(`OPENQASM 3; qubit[3] q; bit[2] c;
+    h q[0]; ry(pi/4) q[1]; rx(pi/6) q[2];
+    cx q[0],q[1]; rz(-pi/3) q[0]; cx q[1],q[2];
+    rz(pi/2) q[1]; h q[0]; cz q[0],q[2]; ry(pi/4) q[2]; rx(-pi/6) q[0];
+    c[0] = measure q[2]; c[1] = measure q[0];`);
+  for (const mode of ["learned","raw"]) {
+    const expected = dense(program,mode);
+    const {rows,distribution} = simulate(model,program,{mode,shots:1,readout:"all"});
+    let tv = 0;
+    for (const [i,[re,im]] of expected.entries()) {
+      const r = rows[i];
+      tv += Math.abs(r.p-re*re-im*im)/2;
+      assert.equal(r.classical,r.bits[2]+r.bits[0]);
+      close(predictWord(distribution,r.bits).p,r.p,1e-14);
+    }
+    assert.ok(tv < 1e-6, String(tv));
+  }
+});
+
+test("prefix parity survives an attached wire and independent register resets", () => {
+  for (const n of [3,8,20,100]) {
+    const chain = Array.from({length:n-1},(_,i) => `cx q[${i}],q[${i+1}];`).join("\n");
+    const program = QASM.parse(`OPENQASM 3; qubit spectator; qubit[${n+1}] q;
+      x spectator; h q[0]; ${chain}
+      cz q[${n-1}],q[${n}]; h q;`);
+    const result = simulate(model,program,{shots:4096});
+    const copy = structuredClone(result.distribution);
+    for (const row of result.rows) {
+      assert.equal(row.bits[0],"1");
+      const ones = row.bits.slice(1,-1).split("1").length-1;
+      assert.equal(ones%2,0);
+    }
+    const even = predictWord(copy,"1"+"0".repeat(n+1));
+    const odd = predictWord(copy,"11"+"0".repeat(n));
+    close(even.p*2**n,1,1e-4);
+    assert.ok(odd.p < 1e-6*even.p);
+    close(predictWord(copy,result.rows[0].bits).logP,result.rows[0].logP,1e-12);
+  }
+});
+
+test("the native head scores each combined prefix for both shots and unobserved words", () => {
+  const circuit = QASM.parse(`qreg q[3]; ry(1.1) q; cx q[0],q[1]; ry(.7) q[1];
+    cz q[2],q[1]; cx q[0],q[2]; ry(.3) q;`);
+  const weights = structuredClone(pack);
+  const encode = values => Buffer.from(new Float32Array(values).buffer).toString("base64");
+  weights.network.neural_readout_scale = encode([1]);
+  function score(bias) {
+    weights.network["readout_mlp.3"].bias = encode([bias,0]);
+    const run = simulate(createModel(weights),circuit,{shots:1});
+    const distribution = structuredClone(run.distribution);
+    close(predictWord(distribution,run.rows[0].bits).logP,run.rows[0].logP,1e-12);
+    return word => predictWord(distribution,word).logP;
+  }
+  const original = score(0), updated = score(.5);
+  // A bias added after combining neighbors shifts the conditional log
+  // odds by the same amount for every prefix, even on a one-shot run.
+  for (const prefix of ["00","01","10","11"]) {
+    const odds = fn => fn(prefix+"0")-fn(prefix+"1");
+    close(odds(updated)-odds(original),.5*Math.tanh(1),1e-12);
+  }
+});
+
 test("2,048 wires and 6,144 gates use only learned operators, including after replacement", () => {
   const n = 2048;
   const chain = Array.from({length:n-1},(_,i) => `cx q[${i}],q[${i+1}];`).join("\n");
@@ -211,10 +306,10 @@ test("OpenQASM 3 single-bit feed-forward defers measurement until readout", () =
     c[0] = measure q[0]; c[1] = measure q[1];
     if (c[1] == 1) { x q[2]; }
     if (c[0]) z q[2]; c[2] = measure q[2];`);
-  // Test the measured Z distribution. The compact neural prediction
-  // does not retain the exact three-wire coherence needed for X.
-  close(teleported.rows.reduce((p,r) => p+(r.bits[2]==="1" ? r.p : 0),0),.25,.005);
-  close(teleported.bloch[2][2],.5,.01);
+  close(teleported.rows.reduce((p,r) => p+(r.bits[2]==="1" ? r.p : 0),0),.25);
+  close(teleported.bloch[2][0],Math.sin(Math.PI/3));
+  close(teleported.bloch[2][1],0);
+  close(teleported.bloch[2][2],.5);
   const result = run(`OPENQASM 3; qubit a; qubit b; bit c = measure a;
     if (!c) { x b; } else { h b; }`);
   close(result.rows[1].p,1);
@@ -224,6 +319,7 @@ test("progress tracks gates, readout passes and batched shot decisions without c
   // Advance the clock on each poll so intermediate reports are deterministic.
   let clock = 0;
   const tracked = vm.runInNewContext(
+    readFileSync(join(__dirname,"..","src/model.js"),"utf8")+"\n"+
     readFileSync(join(__dirname,"..","src/engine.js"),"utf8")+"\n;simulate",
     {performance:{now:() => clock += 100}},
   );
@@ -277,8 +373,35 @@ test("every branch remains queryable independently of shot count and prefix leng
   assert.ok(rare[1].p>0 && rare[1].p<1e-25);
 });
 
+// Regenerate the 20-cycle test input when the external example is absent.
+function rcsSource() {
+  const lines = ["OPENQASM 3; qubit[100] q; bit[100] c;"];
+  for (let q = 0; q < 100; q++) lines.push(`h q[${q}]; t q[${q}];`);
+  for (let cycle = 0; cycle < 20; cycle++) {
+    const k = cycle%5, layout = cycle%10;
+    for (let i = 0; i < 100; i++) {
+      const q = `q[${i}]`;
+      const third = k === 2 ? `t ${q};` : `rz(-pi/4) ${q}; rx(pi/2) ${q}; rz(pi/4) ${q};`;
+      lines.push(k === 3 ? `rx(1.178097) ${q}; rz(0.392699) ${q};` :
+        k === 4 ? `ry(0.785398) ${q}; rz(1.047197) ${q};` :
+        [`rx(pi/2) ${q};`,`ry(pi/2) ${q};`,third][(k+i)%3]);
+    }
+    for (let i = 0; i < 100; i++) {
+      const stride = [1,1,10,10,10,13,19,23,31,43][layout];
+      if (Math.floor(i/stride)%2 !== +(layout === 1 || layout === 3)) continue;
+      const j = layout < 2 ? i-i%10+(i+1)%10 : layout === 4 ? i-i%10+10+(i+1)%10 :
+        layout < 4 ? (i+10)%100 : i+stride;
+      if (j >= 100) continue;
+      lines.push(cycle%2 ? `cz q[${i}],q[${j}];` :
+        `cx q[${i}],q[${j}]; rz(pi/${cycle%4 ? 3 : 4}) q[${j}]; cx q[${j}],q[${i}];`);
+    }
+  }
+  return lines.join("\n")+"\nc = measure q;";
+}
+
 test("100-wire random circuit keeps every gate in one pass and gives distinct estimates", () => {
-  const source = readFileSync(join(__dirname,"..","rcs_100q_20c.qasm"),"utf8");
+  const path = join(__dirname,"..","rcs_100q_20c.qasm");
+  const source = existsSync(path) ? readFileSync(path,"utf8") : rcsSource();
   const circuit = QASM.parse(source);
   const calls = [];
   const monitored = {forward(n,ops,...args) {
