@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data:; worker-src blob:; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>Arch V2 · Quantum circuit simulator</title>
+  <link rel="icon" href="src/arch.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="src/style.css">
+  <script defer src="weights.js"></script>
+  <script defer src="src/qasm.js"></script>
+  <script defer src="src/model.js"></script>
+  <script defer src="src/engine.js"></script>
+  <script defer src="src/visuals.js"></script>
+  <script defer src="src/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="src/arch.svg" alt="" width="36" height="36">Arch <span>V2</span></div>
+    <nav aria-label="Workspace">
+      <button id="simTab" data-icon="circuit" aria-current="page">Simulator</button>
+      <button id="weightsTab" data-icon="layers">Weights</button>
+      <button id="historyTab" data-icon="history">History</button>
+    </nav>
+    <span class="spacer"></span>
+    <span id="online" class="status"><i></i>Local engine</span>
+    <span class="divider"></span>
+    <button id="theme" class="icon" data-icon="sun" title="Toggle light or dark theme"></button>
+    <button id="guide" class="icon" data-icon="help" title="Simulator guide"></button>
+  </header>
+
+  <main>
+    <section id="simPage" aria-label="Simulator">
+      <div class="toolbar">
+        <div class="menu-wrap">
+          <button id="preset" aria-haspopup="true" aria-expanded="false" title="Circuit examples"><span id="circuitName"></span><span data-icon="down"></span></button>
+          <div class="menu" id="examples" hidden></div>
+        </div>
+        <span class="summary" id="summary"></span>
+        <span class="spacer"></span>
+        <label class="shots">Shots
+          <input id="shots" type="number" min="1" step="1" value="4096" aria-label="Shots">
+        </label>
+        <button id="settings" class="outline icon" data-icon="settings" title="Run settings"></button>
+        <button class="primary" id="run" title="Run circuit (Ctrl or ⌘ + Enter)" data-icon="play">Run circuit</button>
+      </div>
+      <div class="workspace">
+        <section class="panel editor">
+          <div class="panel-head">
+            <h2 data-icon="code">OpenQASM <small id="version">3.0</small></h2>
+            <span class="spacer"></span>
+            <button class="icon" id="add" data-icon="plus" title="Insert gate"></button>
+            <button class="icon" id="open" data-icon="folder" title="Open QASM file"></button>
+            <button class="icon" id="save" data-icon="download" title="Save QASM file"></button>
+            <input type="file" id="qasmFile" accept=".qasm,.qasm3,.txt" hidden>
+          </div>
+          <div class="edit-area">
+            <pre id="lines" aria-hidden="true"></pre>
+            <pre id="code" aria-hidden="true"></pre>
+            <textarea id="source" aria-label="OpenQASM source" wrap="off" autocapitalize="off" spellcheck="false" autocomplete="off" autocorrect="off"></textarea>
+          </div>
+          <div class="edit-status">
+            <span id="valid" aria-live="polite"></span>
+            <span id="cursor"></span>
+          </div>
+        </section>
+
+        <section class="panel diagram">
+          <div class="panel-head">
+            <h2 data-icon="circuit">Circuit diagram</h2>
+            <span class="spacer"></span>
+            <button id="zoomOut" class="icon" data-icon="minus" title="Zoom out"></button>
+            <button id="zoom" title="Reset zoom">100%</button>
+            <button id="zoomIn" class="icon" data-icon="plus" title="Zoom in"></button>
+            <span class="divider"></span>
+            <button id="expand" class="icon" data-icon="expand" title="Expand diagram"></button>
+          </div>
+          <div class="diagram-body" tabindex="0" aria-label="Interactive circuit diagram" id="diagram"></div>
+          <div id="runProgress" hidden>
+            <div class="progress-info">
+              <span id="activity" role="status"></span>
+              <span id="elapsed"></span>
+            </div>
+            <label>Circuit <span id="circuitPercent"></span>
+              <progress id="circuitProgress" aria-label="Neural circuit inference" max="100" value="0"></progress>
+            </label>
+            <label>Readout <span id="readoutPercent"></span>
+              <progress id="readoutProgress" aria-label="Readout preparation" max="100" value="0"></progress>
+            </label>
+            <label title="Percentage of shot bits decided across the register">Shots <span id="samplingPercent"></span>
+              <progress id="samplingProgress" aria-label="Shot bits sampled" max="100" value="0"></progress>
+            </label>
+          </div>
+          <output id="shotResult" aria-live="polite"></output>
+        </section>
+
+        <section class="panel distribution">
+          <div class="panel-head">
+            <h2 data-icon="bars">Distribution</h2>
+            <span class="spacer"></span>
+            <select id="metric" aria-label="Distribution metric">
+              <option value="count">Shots</option>
+              <option value="p">Predicted probability</option>
+              <option value="amp">Magnitude</option>
+              <option id="classical" value="classical" hidden>Classical shots</option>
+            </select>
+            <button id="inspect" class="icon" data-icon="table" title="Inspect basis states"></button>
+            <button id="csv" class="icon" data-icon="download" title="Download results CSV"></button>
+          </div>
+          <div id="chart" aria-label="Measurement distribution"></div>
+          <div class="chart-foot">
+            <span id="legend"></span>
+            <span id="chartPages" hidden>
+              <button id="earlierBars" title="Previous chart page" aria-label="Previous chart page">‹</button>
+              <span id="chartPage"></span>
+              <button id="laterBars" title="Next chart page" aria-label="Next chart page">›</button>
+            </span>
+            <button id="states">View states <span data-icon="arrow"></span></button>
+          </div>
+        </section>
+
+        <section class="panel bloch">
+          <div class="panel-head">
+            <h2 data-icon="globe">Bloch estimate</h2>
+            <span class="spacer"></span>
+            <select id="wire" aria-label="Bloch sphere qubit"></select>
+          </div>
+          <div id="sphere" tabindex="0" aria-label="Drag or use arrow keys to rotate. Double-click to reset."></div>
+          <div id="axes"></div>
+        </section>
+      </div>
+      <footer>
+        <button id="active" title="Manage weights" data-icon="chip"></button>
+        <span class="divider"></span>
+        <span id="engine"></span>
+        <span class="spacer"></span>
+        <span id="notice" role="status"></span>
+        <span id="inference" title="Time for one neural circuit pass, including readout"></span>
+        <span id="duration"></span>
+      </footer>
+    </section>
+
+    <section class="page" id="weightsPage" hidden>
+      <div class="toolbar">
+        <h1>Model weights</h1>
+        <span class="spacer"></span>
+        <button id="import" class="primary" data-icon="upload">Import weights</button>
+        <input type="file" id="weightFile" accept=".json" hidden>
+      </div>
+      <div id="weightsInfo" aria-live="polite"></div>
+      <section class="panel guide">
+        <h2 data-icon="code">Update after training</h2>
+        <p>Run the converter in the Arch V2 folder with the Python environment you use for training.</p>
+        <pre>python export_weights.py /path/to/last.pt</pre>
+        <p>Import <strong>last.arch.json</strong> here. Check its gate error and training step, then activate it. To publish a new default, use <code>--bundle</code> and reload the page.</p>
+        <p>Each circuit runs through the trained gate encoder, matrix layers and measurement network in one pass. Re-export older gate-only bundles from their original .pt checkpoints.</p>
+      </section>
+    </section>
+    <section class="page" id="historyPage" hidden>
+      <div class="toolbar">
+        <h1>Run history</h1>
+        <span class="spacer"></span>
+        <button id="clearHistory" class="outline" data-icon="trash">Clear history</button>
+      </div>
+      <p>Reopen a circuit with its shot count, seed and simulation mode. Runs use the currently active weights.</p>
+      <div id="history"></div>
+    </section>
+  </main>
+  <dialog id="modal">
+    <div class="panel-head">
+      <h2 id="modalTitle"></h2>
+      <span class="spacer"></span>
+      <button id="close" class="icon" data-icon="close" title="Close"></button>
+    </div>
+    <div id="modalBody"></div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <noscript>Enable JavaScript to run Arch V2 locally.</noscript>
+</body>
+</html>
