@@ -88,7 +88,7 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
     status = value < n ? "Preparing neural readout" : "Preparing measurement network";
     report(value,value === n || value === 2*n);
   });
-  const step = prefix && prefixDecoder(prefix);
+  const next = measurementCursor({decoder,prefix});
   const inferenceMs = performance.now()-started;
   status = "";
   // Split shots by prefix, retaining log masses for very wide registers.
@@ -138,7 +138,7 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
       if ((states & 255) === 0) report(done);
       continue;
     }
-    const {p,one} = conditionalProbabilities(decoder[i],bits,step,i,bit);
+    const {p,one} = next(i,bits,bit);
     samplingBit = i+1;
     const zeros = splitShots(count,p,one);
     done += count;
@@ -173,10 +173,10 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
 // visited its prefix. Use strings for indices so widths above 53 work too.
 function predictWord({decoder,wire,readBits,prefix},bits,count = 0) {
   if (bits.length !== wire.length || /[^01]/.test(bits)) throw Error("Invalid basis word.");
-  const step = prefix && prefixDecoder(prefix);
+  const next = measurementCursor({decoder,prefix});
   let logP = 0;
   for (let i = 0; i < wire.length; i++) {
-    const {p,one} = conditionalProbabilities(decoder[i],bits,step,i,i && +bits[wire[i-1]]);
+    const {p,one} = next(i,bits,i && +bits[wire[i-1]]);
     logP += bits[wire[i]] === "1" ? (p < one ? Math.log1p(-p) : Math.log(one)) :
       (one < p ? Math.log1p(-one) : Math.log(p));
   }
@@ -185,25 +185,47 @@ function predictWord({decoder,wire,readBits,prefix},bits,count = 0) {
 }
 
 
-// The local predictions supply the checkpoint's two branch input features.
-// Both heads use the same inputs. Causal attention also sees every previous
-// bit, including those without a direct two-wire gate on this wire.
-function conditionalProbabilities({base,inputs,neural,z},bits,step,i,previous) {
-  if (base) return base;
-  let p = 0, one = 0;
-  for (const {parent,weight,covariance,parentZ} of inputs) {
-    const sign = +bits[parent] ? -1 : 1;
-    const conditional = z+covariance/(sign+parentZ);
-    const mean = conditional/Math.max(1,Math.abs(conditional));
-    p += weight*(1+mean);
-    one += weight*(1-mean);
-  }
-  if (!p && !one) { p = 1+z; one = 1-z; }
-  const sum = p+one;
-  p /= sum;
-  one /= sum;
-  const odds = step(i,previous,p,one);
-  return readoutBit(neural,p,one,odds);
+// Both learned heads receive the same prior for a given prefix. Keep both
+// sides of each conditional split until the sampler assigns the shots.
+function measurementCursor({decoder,prefix}) {
+  const step = prefix && prefixDecoder(prefix), signs = new Float64Array(decoder.length);
+  const bound = v => v/Math.max(1,Math.abs(v));
+  return function next(i,bits,previous) {
+    const {base,inputs,neural,z,terms,history,transverse} = decoder[i];
+    if (base) return base;
+    const {prior,previous:before,signal} = history;
+    const sign = signs[i] = prior === undefined ? 1 : signs[prior]*(+bits[prior] ? -1 : 1);
+    let mean = 0;
+    for (const {parent,weight,covariance,parentZ} of inputs) {
+      const bit = +bits[parent] ? -1 : 1;
+      mean += weight*bound(z+covariance/(bit+parentZ));
+    }
+    if (!inputs.length) mean = z;
+    // Resolve the feedback corrections using the two actual outcomes of
+    // each contributing gate. Both parents can be anywhere in the prefix.
+    let sum=0, total=0;
+    for (const {a,b,za,zb,ab,ac,bc,abc,confidence} of terms) {
+      const s = +bits[a] ? -1 : 1, t = +bits[b] ? -1 : 1;
+      const mass = 1+s*za+t*zb+s*t*ab;
+      if (mass>0) {
+        sum+=confidence*bound((z+s*ac+t*bc+s*t*abc)/mass);
+        total+=confidence;
+      }
+    }
+    // The prefix sign adds a signal even when each pair on its own
+    // carries no information. Do not count a known parent twice.
+    if (prior !== undefined && decoder[prior].history.prior !== undefined &&
+        Math.abs(before)<1) {
+      const shift = (1-mean*mean)*(signal-z*before)/(sign+before);
+      mean = bound(mean+shift);
+    }
+    const norm = Math.max(1,total);
+    mean = bound((sum+(norm-total)*mean)/norm);
+    const minority = Math.max((1-Math.abs(mean))/2,prior === undefined ? transverse : 0);
+    const p = mean < 0 ? minority : 1-minority;
+    const one = mean < 0 ? 1-minority : minority;
+    return readoutBit(neural,p,one,step(i,previous,p,one));
+  };
 }
 
 // Avoid printing zero for a finite probability outside the floating-point

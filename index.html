@@ -4,12 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data:; worker-src blob:; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file: 'wasm-unsafe-eval'; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data:; worker-src blob:; connect-src 'none'; object-src 'none'; base-uri 'none'">
   <title>Arch V2 · Quantum circuit simulator</title>
   <link rel="icon" href="src/arch.svg" type="image/svg+xml">
   <link rel="stylesheet" href="src/style.css">
   <script defer src="weights.js"></script>
   <script defer src="src/qasm.js"></script>
+  <script defer src="src/prefix-kernel.js"></script>
   <script defer src="src/model.js"></script>
   <script defer src="src/engine.js"></script>
   <script defer src="src/visuals.js"></script>
@@ -154,7 +155,7 @@
         <p>Run the converter in the Arch V2 folder with the Python environment you use for training.</p>
         <pre>python export_weights.py /path/to/last.pt</pre>
         <p>Import <strong>last.arch.json</strong> here. Check its gate error and training step, then activate it. To publish a new default, use <code>--bundle</code> and reload the page.</p>
-        <p>Each circuit runs through the trained gate encoder, matrix layers and measurement network in one pass. Re-export older gate-only bundles from their original .pt checkpoints.</p>
+        <p>The network encodes each circuit once and reads the complete measured prefix at every shot bit. Re-export older bundles from their original .pt checkpoints to include the causal readout weights.</p>
       </section>
     </section>
     <section class="page" id="historyPage" hidden>
