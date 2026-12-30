@@ -3,7 +3,10 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
   const started = performance.now();
   const {n} = program;
   const ops = program.ops;
+  // Full enumeration is used by the independent statevector benchmark.
+  // The app only ranks finished observations, never partial prefixes.
   const enumerate = readout === "all";
+  const displayCount = 32;
 
   // Circuit progress follows completed inference stages. The network
   // receives the complete lowered sequence once, independent of shots.
@@ -72,7 +75,7 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
   }
 
   const batch = ops.flatMap(primitives);
-  const {bloch,wire,decoder} = model.forward(n,batch,mode,(fraction,label) => {
+  const {bloch,wire,decoder,prefix} = model.forward(n,batch,mode,(fraction,label) => {
     status = label;
     const amount = Math.round(100*fraction);
     report(amount,amount !== done);
@@ -85,69 +88,95 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
     status = value < n ? "Preparing neural readout" : "Preparing measurement network";
     report(value,value === n || value === 2*n);
   });
+  const step = prefix && prefixDecoder(prefix);
   const inferenceMs = performance.now()-started;
   status = "";
   // Split shots by prefix, retaining log masses for very wide registers.
   // The explicit stack also handles widths beyond JavaScript's call stack.
-  const rows = [], bits = Array(n);
-  let outcomes = 0;
+  const rows = [], bits = Array(n), readBits = program.readBits || [];
+  const mapped = readBits.length && (readBits.length !== n || readBits.some((q,i) => q !== i));
+  const histogram = mapped ? new Map() : null;
+  let outcomes = 0, mostFrequent = {bits:"",count:0,ties:0};
+  function observe(word,count) {
+    if (count > mostFrequent.count) mostFrequent = {bits:word,count,ties:1};
+    else if (count === mostFrequent.count) mostFrequent.ties++;
+  }
+  // Each completed word is visited once with its entire shot count.
+  // Log probabilities preserve ordering below the floating-point range.
+  function retain(list,row,key) {
+    let lo = 0, hi = list.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo+hi)/2), other = list[mid];
+      if (other[key] > row[key] || (other[key] === row[key] && other.bits < row.bits)) lo = mid+1;
+      else hi = mid;
+    }
+    if (lo < displayCount) {
+      list.splice(lo,0,row);
+      if (list.length > displayCount) list.pop();
+    }
+  }
   // Each split resolves one more bit for every shot sharing this prefix.
   // Count those decisions separately from complete bitstrings at the leaves.
   samplingBit = 1;
   begin("sampling",shots*n);
   const stack = [{i:0, count:shots, logP:0}];
   while (stack.length) {
-    const {i, count, logP, bit, parity = 1} = stack.pop();
+    const {i, count, logP, bit} = stack.pop();
     if (i) bits[wire[i-1]] = bit;
     if (i === n) {
-      rows.push({bits:bits.join(""), p:Math.exp(logP), logP, count});
-      if (count) outcomes++;
+      const row = {bits:bits.join(""), p:Math.exp(logP), logP, count};
+      if (histogram) row.classical = readBits.map(q => bits[q]).join("");
+      if (count) {
+        outcomes++;
+        if (histogram) histogram.set(row.classical,(histogram.get(row.classical) || 0)+count);
+        else observe(row.bits,count);
+      }
+      if (enumerate) rows.push(row);
+      else if (count) retain(rows,row,"logP");
       completedShots += count;
-      states = rows.length;
+      states = outcomes;
       if ((states & 255) === 0) report(done);
       continue;
     }
-    const sign = decoder[i].first ? 1 : parity;
-    const {p,one} = conditionalProbabilities(decoder[i],bits,sign);
+    const {p,one} = conditionalProbabilities(decoder[i],bits,step,i,bit);
     samplingBit = i+1;
     const zeros = splitShots(count,p,one);
     done += count;
     if (count && (i & 63) === 0) report(done);
     if (enumerate || count > zeros) {
-      stack.push({i:i+1,bit:1,parity:-sign,count:count-zeros,logP:logP+(p < one ? Math.log1p(-p) : Math.log(one))});
+      stack.push({i:i+1,bit:1,count:count-zeros,logP:logP+(p < one ? Math.log1p(-p) : Math.log(one))});
     }
-    if (enumerate || zeros) stack.push({i:i+1,bit:0,parity:sign,count:zeros,logP:logP+(one < p ? Math.log1p(-one) : Math.log(p))});
+    if (enumerate || zeros) stack.push({i:i+1,bit:0,count:zeros,logP:logP+(one < p ? Math.log1p(-one) : Math.log(p))});
   }
   report(total,true);
-  begin("results",rows.length);
+  begin("results",histogram?.size ?? rows.length);
   if (enumerate) rows.sort((a,b) => a.bits < b.bits ? -1 : 1);
-  // Retain every predicted basis row and aggregate its assigned bits.
-  const readBits = program.readBits || [];
   let measurements = null;
-  if (readBits.length && (readBits.length !== n || readBits.some((q,i) => q !== i))) {
-    const histogram = new Map();
-    for (const row of rows) {
-      row.classical = readBits.map(q => row.bits[q]).join("");
-      if (row.count) histogram.set(row.classical,(histogram.get(row.classical) || 0) + row.count);
+  if (histogram) {
+    measurements = [];
+    for (const [bits,count] of histogram) {
+      observe(bits,count);
+      if (enumerate) measurements.push({bits,count});
+      else retain(measurements,{bits,count},"count");
       if ((++done & 255) === 0) report(done);
     }
-    measurements = Array.from(histogram, ([bits,count]) => ({bits,count,p:count/shots}));
   }
+  const otherShots = shots-rows.reduce((sum,row) => sum+row.count,0);
   report(total,true);
-  return {rows, measurements, bloch, shots, outcomes, mode, inferenceMs,
-          distribution:{decoder,wire,readBits},
+  return {rows, measurements, measurementOutcomes:histogram?.size, mostFrequent,
+          bloch, shots, outcomes, otherShots, mode, inferenceMs,
+          distribution:{decoder,wire,readBits,prefix},
           complete:enumerate, runtime:performance.now()-started};
 }
 
 // Any basis word can be scored from the same neural pass, even if no shot
 // visited its prefix. Use strings for indices so widths above 53 work too.
-function predictWord({decoder,wire,readBits},bits,count = 0) {
+function predictWord({decoder,wire,readBits,prefix},bits,count = 0) {
   if (bits.length !== wire.length || /[^01]/.test(bits)) throw Error("Invalid basis word.");
-  let logP = 0, sign = 1;
+  const step = prefix && prefixDecoder(prefix);
+  let logP = 0;
   for (let i = 0; i < wire.length; i++) {
-    if (decoder[i].first) sign = 1;
-    const {p,one} = conditionalProbabilities(decoder[i],bits,sign);
-    if (+bits[wire[i]]) sign = -sign;
+    const {p,one} = conditionalProbabilities(decoder[i],bits,step,i,i && +bits[wire[i-1]]);
     logP += bits[wire[i]] === "1" ? (p < one ? Math.log1p(-p) : Math.log(one)) :
       (one < p ? Math.log1p(-one) : Math.log(p));
   }
@@ -156,42 +185,25 @@ function predictWord({decoder,wire,readBits},bits,count = 0) {
 }
 
 
-function conditionalProbabilities({base,inputs,neural,z,joint,parity},bits,prefixSign) {
+// The local predictions supply the checkpoint's two branch input features.
+// Both heads use the same inputs. Causal attention also sees every previous
+// bit, including those without a direct two-wire gate on this wire.
+function conditionalProbabilities({base,inputs,neural,z},bits,step,i,previous) {
   if (base) return base;
   let p = 0, one = 0;
-  if (joint) {
-    const {parents,even,odd} = joint;
-    let signs = 0;
-    for (let i = 0; i < parents.length; i++) signs += (+bits[parents[i]])*2**i;
-    for (let i = 0; i < even.length; i++) {
-      let sign = 1;
-      for (let mask = i&signs; mask; mask &= mask-1) sign = -sign;
-      p += sign*(even[i]+odd[i]);
-      one += sign*(even[i]-odd[i]);
-    }
-    p = Math.max(0,p);
-    one = Math.max(0,one);
-  } else {
-    for (const {parent,weight,covariance,parentZ} of inputs) {
-      const sign = +bits[parent] ? -1 : 1;
-      const conditional = z+covariance/(sign+parentZ);
-      const mean = conditional/Math.max(1,Math.abs(conditional));
-      p += weight*(1+mean);
-      one += weight*(1-mean);
-    }
+  for (const {parent,weight,covariance,parentZ} of inputs) {
+    const sign = +bits[parent] ? -1 : 1;
+    const conditional = z+covariance/(sign+parentZ);
+    const mean = conditional/Math.max(1,Math.abs(conditional));
+    p += weight*(1+mean);
+    one += weight*(1-mean);
   }
   if (!p && !one) { p = 1+z; one = 1-z; }
   const sum = p+one;
-  // A prefix parity can constrain the next wire even when all its
-  // pair correlations vanish. Use its centered response only for the
-  // uncertainty left by the local prediction.
-  if (parity && p && one && Math.abs(parity.prefix) < 1) {
-    const covariance = parity.signal-z*parity.prefix;
-    const shift = 2*(p/sum)*(one/sum)*covariance/(prefixSign+parity.prefix);
-    const zero = Math.max(0,p/sum+shift), other = Math.max(0,one/sum-shift);
-    return readoutBit(neural,zero/(zero+other),other/(zero+other));
-  }
-  return readoutBit(neural,p/sum,one/sum);
+  p /= sum;
+  one /= sum;
+  const odds = step(i,previous,p,one);
+  return readoutBit(neural,p,one,odds);
 }
 
 // Avoid printing zero for a finite probability outside the floating-point

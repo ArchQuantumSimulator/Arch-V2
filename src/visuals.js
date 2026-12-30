@@ -125,14 +125,12 @@ function drawChart(result, offset = 0) {
   const fmt = (n, digits) => n > 0 && n < 1e-4 ? n.toExponential(1) : suffix ? (100*n).toFixed(digits)+"%" :
     metric === "count" ? Math.round(n).toLocaleString("en-US") : n.toFixed(digits+1);
   const pageSize = Math.max(1,Math.floor((el.clientWidth-48)/(exponent ? 62 : el.clientWidth < 430 ? 40 : 52)));
-  const ordered = [...data];
-  if (ordered.length > pageSize) ordered.sort((a,b) => value(b)-value(a));
-  else ordered.sort((a,b) => a.bits.localeCompare(b.bits));
-  const rows = ordered.slice(offset,offset+pageSize);
-  $("chartPages").hidden = ordered.length <= pageSize;
-  $("chartPage").textContent = (offset+1)+"–"+(offset+rows.length)+" / "+ordered.length;
+  // Keep the rank stable across chart sizes and measurement metrics.
+  const rows = data.slice(offset,offset+pageSize);
+  $("chartPages").hidden = data.length <= pageSize;
+  $("chartPage").textContent = (offset+1)+"–"+(offset+rows.length)+" / "+data.length;
   $("earlierBars").disabled = !offset;
-  $("laterBars").disabled = offset+pageSize >= ordered.length;
+  $("laterBars").disabled = offset+pageSize >= data.length;
   $("earlierBars").onclick = () => drawChart(result,offset-pageSize);
   $("laterBars").onclick = () => drawChart(result,offset+pageSize);
   const peak = data.reduce((v,row) => Math.max(v,value(row)),0) || 1;
@@ -152,9 +150,14 @@ function drawChart(result, offset = 0) {
   }).join("");
   el.innerHTML = `<div class="plot">${grid}${bars}</div>`;
   const low = exponent ? data.reduce((min,r) => Math.min(min,value(r)),Infinity) : 0;
-  $("legend").textContent =
-    (exponent ? `${low.toPrecision(4)}–${peak.toPrecision(4)} × 10^${exponent}` : metric === "count" ? `${result.shots.toLocaleString("en-US")} ${result.shots === 1 ? "shot" : "shots"}` :
-      result.complete ? "Model prediction" : "Observed states");
+  const total = classical ? result.measurementOutcomes : result.outcomes;
+  const other = classical ? result.shots-data.reduce((sum,row) => sum+row.count,0) : result.otherShots;
+  const range = exponent ? ` · Scale 10^${exponent}` : "";
+  $("legend").textContent = (other ? `Top ${data.length} of ${number(total)}` :
+    metric === "count" ? `${number(result.shots)} ${result.shots === 1 ? "shot" : "shots"}` : "Observed states") + range;
+  $("legend").title = (classical ? "By shot count" : "By predicted probability") +
+    ` · ${number(other)} shots outside the chart` +
+    (exponent ? ` · ${low.toPrecision(4)}–${peak.toPrecision(4)} × 10^${exponent}` : "");
 }
 
 // Orthographic projection of a rotatable Bloch sphere. The vector has length

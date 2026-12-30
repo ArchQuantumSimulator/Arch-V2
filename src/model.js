@@ -7,7 +7,7 @@ function gelu(x) {
 
 // Evaluate the native measurement MLP for this prefix. Only its last
 // two inputs (conditional log probabilities) change with the shot bits.
-function readoutBit({head,mean,sumSquares,projection},p,one) {
+function readoutBit({head,mean,sumSquares,projection},p,one,causalOdds = 0) {
   if (!Number.isFinite(p+one)) throw Error("Invalid readout probabilities.");
   if (!p || !one) return {p,one};
   const logP = Math.log(p), logOne = Math.log(one);
@@ -20,27 +20,110 @@ function readoutBit({head,mean,sumSquares,projection},p,one) {
     const x = (projection[i]+w0[i]*left+w1[i]*right)*inv + bias[i];
     difference += output[i]*gelu(x);
   }
-  const odds = logP-logOne+scale*difference;
+  const odds = logP-logOne+scale*difference+causalOdds;
   if (!Number.isFinite(odds)) throw Error("Non-finite neural prediction. Check weights and angles.");
   // Retain the minority probability even when the larger rounds to 1.
   const tail = Math.exp(-Math.abs(odds)), low = tail/(1+tail), high = 1/(1+tail);
   return odds < 0 ? {p:low,one:high} : {p:high,one:low};
 }
 
+// One cursor per depth-first traversal. On a sibling visit the suffix is
+// overwritten from that depth. Everything before it is the shared prefix.
+function prefixDecoder(context) {
+  const {n,dim,width,attentionHeads,base,bos,bitEmb,causalScale,blocks,input,norm,head} = context;
+  const span = dim/attentionHeads, scale = 1/Math.sqrt(span);
+  const {exp,sqrt,log} = Math;
+  const cache = blocks.map(() => new Float64Array(2*dim*n));
+  const scores = new Float64Array(n), x = new Float64Array(dim);
+  const normalized = new Float64Array(dim), qkv = new Float64Array(3*dim);
+  const hidden = new Float64Array(width), mixed = new Float64Array(dim);
+
+  function normalize({weight,bias}) {
+    let sum = 0, variance = 0;
+    for (let j = 0; j < dim; j++) sum += x[j];
+    const mean = sum/dim;
+    for (let j = 0; j < dim; j++) variance += (x[j]-mean)**2;
+    const inv = 1/sqrt(variance/dim+1e-5);
+    for (let j = 0; j < dim; j++) normalized[j] = (x[j]-mean)*inv*weight[j]+bias[j];
+  }
+
+  function linear({weight,bias},src,out,residual = false) {
+    const length = src.length;
+    for (let i = 0, k = 0; i < bias.length; i++) {
+      let v = bias[i], j = 0;
+      for (; j+3 < length; j += 4, k += 4) {
+        v += weight[k]*src[j]+weight[k+1]*src[j+1]+weight[k+2]*src[j+2]+weight[k+3]*src[j+3];
+      }
+      for (; j < length; j++) v += weight[k++]*src[j];
+      out[i] = residual ? out[i]+v : v;
+    }
+  }
+
+  // Interleaved K,V rows. Every head includes the entire active range.
+  function attend(kv,count) {
+    mixed.fill(0);
+    for (let start = 0; start < dim; start += span) {
+      const end = start+span;
+      let max = -Infinity, sum = 0;
+      for (let r = 0, at = 0; r < count; r++, at += 2*dim) {
+        let dot = 0;
+        for (let j = start; j < end; j++) dot += qkv[j]*kv[at+j];
+        scores[r] = dot*scale;
+        if (scores[r] > max) max = scores[r];
+      }
+      for (let r = 0, at = dim; r < count; r++, at += 2*dim) {
+        const v = exp(scores[r]-max);
+        sum += v;
+        for (let j = start; j < end; j++) mixed[j] += v*kv[at+j];
+      }
+      for (let j = start; j < end; j++) mixed[j] /= sum;
+    }
+  }
+
+  // log(0) cannot enter a linear layer. Only an exact zero needs a
+  // finite embedding. Its actual mass stays zero in the measurement head.
+  return function step(i,previous,p,one) {
+    const l = log(p || Number.MIN_VALUE), r = log(one || Number.MIN_VALUE);
+    for (let j = 0; j < dim; j++) {
+      const token = i ? bitEmb[previous*dim+j] : bos[j];
+      x[j] = base[i*dim+j]+token+input.bias[j]+input.weight[2*j]*l+input.weight[2*j+1]*r;
+    }
+    for (let b = 0; b < blocks.length; b++) {
+      const block = blocks[b], kv = cache[b];
+      normalize(block.ln1);
+      linear(block.qkv,normalized,qkv);
+      kv.set(qkv.subarray(dim),i*2*dim);
+      attend(kv,i+1);
+      linear(block.proj,mixed,x,true);
+      normalize(block.ln_cross);
+      linear(block.cq,normalized,qkv);
+      attend(block.cross,n);
+      linear(block.cproj,mixed,x,true);
+      normalize(block.ln2);
+      linear(block.fc1,normalized,hidden);
+      for (let j = 0; j < width; j++) hidden[j] = gelu(hidden[j]);
+      linear(block.fc2,hidden,x,true);
+    }
+    normalize(norm);
+    linear(head,normalized,qkv);
+    return causalScale*(qkv[0]-qkv[1]);
+  };
+}
+
 // The page and its Blob worker share this predictor and the readout above.
 function createModel(pack) {
   const singles = "ID H X Y Z S SDG T TDG SX SXDG RX RY RZ P U".split(" ");
   const pairs = "CX CY CZ CH SWAP ISWAP CP CRX CRY CRZ RZZ RXX RYY".split(" ");
-  const {frequencies: K, width, dim, network, attentionHeads, mixers} = pack || {};
+  const {frequencies: K, width, dim, network, attentionHeads, mixers, readoutBlocks} = pack || {};
   const features = 6 * K + 7;
   const integer = n => Number.isSafeInteger(n) && n >= 0;
-  if (pack?.format !== "arch-v2-neural-2" || !network ||
+  if (pack?.format !== "arch-v2-neural-3" || !network || !integer(readoutBlocks) || !readoutBlocks ||
       !integer(mixers) || !mixers || !integer(attentionHeads) || !attentionHeads || dim % attentionHeads ||
       !integer(dim) || !dim || dim % 8 ||
       !integer(K) || !integer(width) || width < 1 ||
       typeof pack.label !== "string" || !pack.label.trim() || pack.label.length > 120 ||
       !integer(pack.step) || !integer(pack.epoch) || !Array.isArray(pack.heads) || pack.heads.length !== 2) {
-    throw Error("This version needs the recurrent network. Re-export the .pt file with export_weights.py.");
+    throw Error("Full-prefix readout needs the causal decoder. Re-export the .pt file with export_weights.py.");
   }
 
   let parameters = 0;
@@ -80,6 +163,9 @@ function createModel(pack) {
   const posScale = Math.tanh(unpack(network.pos_scale,1)[0]);
   const scale = Math.tanh(unpack(network.neural_readout_scale,1)[0]);
   const obsScale = Math.tanh(unpack(network.obs_residual_scale,1)[0]);
+  const causalScale = Math.tanh(unpack(network.causal_readout_scale,1)[0]);
+  const bos = unpack(network.bit_bos,dim);
+  const bitEmb = unpack(network["bit_emb.weight"],2*dim);
   const layers = {};
   function layer(name,rows,cols = 1) {
     layers[name] = {weight:unpack(network[name]?.weight,rows*cols), bias:unpack(network[name]?.bias,rows)};
@@ -90,6 +176,7 @@ function createModel(pack) {
     ["op_1q.0",width,3*dim], ["op_1q.2",2*dim,width],
     ["op_2q.0",width,5*dim], ["op_2q.2",4*dim,width],
     ["readout_mlp.0",dim+2], ["readout_mlp.1",width,dim+2], ["readout_mlp.3",2,width],
+    ["branch_in_proj",dim,2], ["readout_norm",dim], ["readout_head",2,dim],
     ["obs_head.0",dim+4], ["obs_head.1",width,dim+4], ["obs_head.3",8,width],
     ["edge_bias_proj",attentionHeads,dim],
   ]) layer(...spec);
@@ -99,6 +186,17 @@ function createModel(pack) {
     layer(key+"ln2",dim);
     layer(key+"qkv",3*dim,dim);
     layer(key+"proj",dim,dim);
+    layer(key+"fc1",width,dim);
+    layer(key+"fc2",dim,width);
+  }
+  for (let i = 0; i < readoutBlocks; i++) {
+    const key = "readout_blocks."+i+".";
+    for (const name of ["ln1","ln_s","ln_cross","ln2"]) layer(key+name,dim);
+    layer(key+"qkv",3*dim,dim);
+    layer(key+"proj",dim,dim);
+    layer(key+"cq",dim,dim);
+    layer(key+"ckv",2*dim,dim);
+    layer(key+"cproj",dim,dim);
     layer(key+"fc1",width,dim);
     layer(key+"fc2",dim,width);
   }
@@ -416,6 +514,32 @@ function createModel(pack) {
     for (const row of rows) Object.assign(row,readoutBit(prepared[row.q],row.p,row.one ?? 1-row.p));
   }
 
+  // Positions and all cross-attention keys/values depend only on the
+  // completed circuit pass. Share them across shots and indexed queries.
+  function preparePrefix(h) {
+    const n = h.length/dim, base = h.slice(), blocks = [];
+    for (let q = 0; q < n; q++) {
+      for (let j = 0; j < dim; j += 2) {
+        const angle = q*Math.exp(-Math.log(10000)*j/dim);
+        base[q*dim+j] += Math.sin(angle);
+        base[q*dim+j+1] += Math.cos(angle);
+      }
+    }
+    for (let i = 0; i < readoutBlocks; i++) {
+      const prefix = "readout_blocks."+i+".", block = {};
+      const normalized = Array.from({length:n},(_,q) =>
+        norm(prefix+"ln_s",h.subarray(q*dim,(q+1)*dim)));
+      const cross = new Float64Array(2*h.length);
+      dense(prefix+"ckv",normalized).forEach((row,q) => cross.set(row,2*q*dim));
+      for (const name of ["ln1","qkv","proj","ln_cross","cq","cproj","ln2","fc1","fc2"]) {
+        block[name] = layers[prefix+name];
+      }
+      blocks.push({...block,cross});
+    }
+    return {n,dim,width,attentionHeads,base,bos,bitEmb,causalScale,blocks,
+      input:layers.branch_in_proj,norm:layers.readout_norm,head:layers.readout_head};
+  }
+
   // Modified Gram-Schmidt with a second pass prevents norm drift even on long circuits.
   // Complex matrices are row-major, real block followed by imaginary block.
   function unitary(m) {
@@ -483,14 +607,10 @@ function createModel(pack) {
 
   // Reduce predicted local features and centered pair features. Only
   // observed interactions have edge rows. No global amplitude array.
-  function featuresForReadout(n,ops,{tokens,ids},mode,progress,groups) {
+  function featuresForReadout(n,ops,{tokens,ids},mode,progress) {
     for (const t of tokens) {
       const u = mode === "raw" ? t.operator : unitary(t.operator.slice());
       t.features = featureWeights(u,t.pair ? 4 : 2);
-    }
-    const grouped = new Uint8Array(n);
-    for (const group of groups) if (group.joint) {
-      for (const q of group.qs) grouped[q] = 1;
     }
     const bloch = Array.from({length:n},() => [0,0,1]);
     const links = Array.from({length:n},() => new Map());
@@ -559,8 +679,6 @@ function createModel(pack) {
     for (let t = 0; t < ops.length; t++) {
       if (!(t%1024)) progress(.73+.07*t/ops.length,"Reducing output features");
       const [a,b] = ops[t].qs, pair = b !== undefined;
-      // Closed regions use their joint response directly at readout.
-      if (grouped[a]) continue;
       const A = bloch[a], B = bloch[b], stride = pair ? 4 : 1, size = 4*stride;
       const W = tokens[ids[t]].features, edge = links[a].get(b);
       const previous = edge && resolve(edge,a);
@@ -655,276 +773,50 @@ function createModel(pack) {
   }
 
   // Include the incoming and outgoing partners of a two-wire operation.
-  // Operations on disjoint wires never change these neighborhoods.
-  function readoutGroups(n,ops) {
-    const parent = Array.from({length:n},(_,q) => q);
-    function root(q) {
-      while (parent[q] !== q) q = parent[q] = parent[parent[q]];
-      return q;
-    }
-    const contacts = new Array(ops.length);
-    function visit(start,end,step) {
-      const last = new Array(n);
-      for (let t = start; t !== end; t += step) {
-        const [a,b] = ops[t].qs;
-        if (b === undefined) continue;
-        const region = contacts[t] ??= new Set([a,b]);
-        if (last[a] !== undefined) region.add(last[a]);
-        if (last[b] !== undefined) region.add(last[b]);
-        last[a] = b;
-        last[b] = a;
-        if (step > 0) parent[root(a)] = root(b);
-      }
-    }
-    visit(0,ops.length,1);
-    visit(ops.length-1,-1,-1);
-    const groups = new Map();
-    for (let q = 0; q < n; q++) {
-      const id = root(q);
-      if (!groups.has(id)) groups.set(id,{qs:[],steps:[],joint:false});
-      groups.get(id).qs.push(q);
-    }
-    for (let t = 0; t < ops.length; t++) {
-      const group = groups.get(root(ops[t].qs[0]));
-      group.steps.push(t);
-    }
-    // Two overlapping responses can carry a common pair through an
-    // intervening change of partners. Only combine them if their union
-    // accounts for every wire in the connected group.
-    for (const group of groups.values()) {
-      const width = group.qs.length;
-      let largest = 0;
-      for (const t of group.steps) largest = Math.max(largest,contacts[t]?.size ?? 0);
-      if (largest === width) { group.joint = true; continue; }
-      // A union with two shared wires contains at most |A|+|B|-2 wires.
-      if (2*largest-2 < width) continue;
-      const regions = new Map();
-      for (const t of group.steps) {
-        const a = contacts[t];
-        if (!a || a.size+largest-2 < width) continue;
-        const key = [...a].sort((x,y) => x-y).join(",");
-        if (regions.has(key)) continue;
-        for (const b of regions.values()) {
-          if (a.size+b.size-2 >= width && group.qs.every(q => a.has(q) || b.has(q))) {
-            group.joint = true;
-            break;
-          }
-        }
-        if (group.joint) break;
-        regions.set(key,a);
-      }
-    }
-    return groups.values();
-  }
-
-  // Apply each predicted feature map on its own axes while carrying the
-  // response on the other axes. Index digits are I, X, Y and Z. No basis
-  // probabilities or amplitudes are stored in these channels.
-  function jointResponse({qs,steps},ops,{tokens,ids},bloch,mode,advance) {
-    const stride = new Map(qs.map((q,i) => [q,4**i]));
-    const v = new Float64Array(4**qs.length);
-    v[0] = 1;
-    for (const s of stride.values()) v.copyWithin(3*s,0,s);
-    const x = new Float64Array(16), indices = new Int32Array(16);
-    for (const t of steps) {
-      const [a,b] = ops[t].qs, A = stride.get(a), B = stride.get(b);
-      const W = tokens[ids[t]].features, size = B ? 16 : 4;
-      for (let k = 0; k < size; k++) indices[k] = B ? (k>>2)*A+(k%4)*B : k*A;
-      const lo = B ? Math.min(A,B) : A, hi = B ? Math.max(A,B) : v.length;
-      for (let block = 0; block < v.length; block += 4*hi) {
-        for (let j = block; j < block+hi; j += 4*lo) {
-          for (let k = j; k < j+lo; k++) {
-            if (!B) {
-              const a = v[k], b = v[k+A], c = v[k+2*A], d = v[k+3*A];
-              v[k] = W[0]*a+W[1]*b+W[2]*c+W[3]*d;
-              v[k+A] = W[4]*a+W[5]*b+W[6]*c+W[7]*d;
-              v[k+2*A] = W[8]*a+W[9]*b+W[10]*c+W[11]*d;
-              v[k+3*A] = W[12]*a+W[13]*b+W[14]*c+W[15]*d;
-              continue;
-            }
-            for (let c = 0; c < 16; c++) x[c] = v[k+indices[c]];
-            for (let r = 0, p = 0; r < 16; r++) {
-              let value = 0;
-              for (let c = 0; c < 16; c += 4, p += 4) {
-                value += W[p]*x[c]+W[p+1]*x[c+1]+W[p+2]*x[c+2]+W[p+3]*x[c+3];
-              }
-              v[k+indices[r]] = value;
-            }
-          }
-        }
-      }
-      if (!(v[0] > 0) || !Number.isFinite(v[0])) throw Error("Invalid joint readout features.");
-      if (mode === "raw") {
-        const norm = v[0];
-        for (let k = 0; k < v.length; k++) v[k] /= norm;
-      }
-      advance(v.length);
-    }
-    const norm = v[0];
-    // A measured 0 projects onto I+Z and a 1 onto I-Z. Carry the
-    // coefficients, so the actual prefix selects signs at sampling time.
-    const parents = [], axes = [0], rows = [];
-    for (const [q,s] of stride) {
-      bloch[q] = [v[s]/norm,v[2*s]/norm,v[3*s]/norm];
-      const even = Float64Array.from(axes,i => v[i]/norm);
-      const odd = Float64Array.from(axes,i => v[i+3*s]/norm);
-      const neighbor = stride.get((q+1)%bloch.length);
-      const zz = neighbor ? v[3*(s+neighbor)]/norm : undefined;
-      rows.push({q,parents:parents.slice(),even,odd,zz});
-      parents.push(q);
-      for (let i = 0, count = axes.length; i < count; i++) axes.push(axes[i]+3*s);
-    }
-    return rows;
-  }
-
-  // Follow a product of measured Z axes back to the input features.
-  // Each predicted map acts on one or two feature vectors. For a pair,
-  // project the joint response onto its two local directions. This is
-  // exact for a product response, including a Pauli string of any length.
-  function parityResponse(steps,ops,{tokens,ids},wire,start,last,end,z) {
-    for (let i = start; i < end; i++) {
-      const a = z[wire[i]];
-      a[0] = +(i > last);
-      a[1] = a[2] = 0;
-      a[3] = +(i <= last);
-    }
-    const x = new Float64Array(16), y = new Float64Array(16);
-    let weight = 1;
-    for (let k = steps.length-1; k >= 0; k--) {
-      const t = steps[k], [a,b] = ops[t].qs;
-      const A = z[a], B = z[b], W = tokens[ids[t]].features;
-      // Gates outside the backwards cone of a measurement have no
-      // effect on it. Reuse the scratch arrays across nested prefixes.
-      if (A[0] === 1 && !A[1] && !A[2] && !A[3] &&
-          (!B || (B[0] === 1 && !B[1] && !B[2] && !B[3]))) continue;
-      const size = B ? 16 : 4;
-      for (let i = 0; i < size; i++) x[i] = B ? A[i>>2]*B[i%4] : A[i];
-      y.fill(0);
-      for (let i = 0, p = 0; i < size; i++) {
-        for (let j = 0; j < size; j++) y[j] += W[p++]*x[i];
-      }
-      if (!B) {
-        A.set(y.subarray(0,4));
-        continue;
-      }
-      // Use the strongest column to orient the projection. Include all
-      // columns in the response and retain its length as the signal weight.
-      let column = 0, length = 0;
-      for (let j = 0; j < 4; j++) {
-        const v = y[j]**2+y[4+j]**2+y[8+j]**2+y[12+j]**2;
-        if (v > length) { length = v; column = j; }
-      }
-      if (!length) return 0;
-      length = Math.sqrt(length);
-      for (let i = 0; i < 4; i++) A[i] = y[4*i+column]/length;
-      B.fill(0);
-      for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) B[j] += A[i]*y[4*i+j];
-      const norm = Math.sqrt(B[0]**2+B[1]**2+B[2]**2+B[3]**2);
-      if (!norm) return 0;
-      weight *= norm;
-      for (let j = 0; j < 4; j++) B[j] /= norm;
-    }
-    for (let i = start; i < end; i++) {
-      const v = z[wire[i]];
-      weight *= v[0]+v[3];
-    }
-    return weight/Math.max(1,Math.abs(weight));
-  }
-
-  // Encode the circuit once. All shot prefixes share the resulting features.
+  // The measurement decoder always sees declared wire order, including
+  // independent wires. Its self-attention is never restarted at a gate edge.
   function forward(n,ops,mode,progress = () => {},prepare = () => {}) {
     const batch = encodeBatch(ops);
     progress(.18,"Encoding circuit");
     const h = scan(n,ops,batch,progress);
     progress(.72,"Projecting neural outputs");
-    const groups = [...readoutGroups(n,ops)];
-    const {bloch,links,explained} = featuresForReadout(n,ops,batch,mode,progress,groups);
+    const {bloch,links,explained} = featuresForReadout(n,ops,batch,mode,progress);
     mix(h,ops,batch,f => progress(.8+.2*f,"Cross-wire attention"));
     progress(1,"Circuit encoded");
     prepare(0);
-    const wire = [];
-    const joint = new Map(), parity = new Map(), first = new Set(), seen = new Uint8Array(n);
-    const work = groups.reduce((sum,g) => sum+g.steps.length*
-      (g.joint ? 4**g.qs.length : g.qs.length-1),0);
-    let done = 0;
-    function advance(units) {
-      done += units;
-      if (work) prepare(n*done/work);
-    }
-    for (const group of groups) {
-      first.add(group.qs[0]);
-      if (group.joint) {
-        const rows = jointResponse(group,ops,batch,bloch,mode,advance);
-        for (const row of rows) {
-          wire.push(row.q);
-          joint.set(row.q,row);
-        }
-        continue;
-      }
-      // Visit related wires together. Keep the positions of output bits
-      // independent of the order used to draw the measurement.
-      const start = wire.length, root = group.qs[0];
-      wire.push(root);
-      seen[root] = 1;
-      for (let j = start; j < wire.length; j++) {
-        for (const q of links[wire[j]].keys()) if (!seen[q]) {
-          wire.push(q);
-          seen[q] = 1;
-        }
-      }
-      if (group.qs.length > 2) {
-        const scratch = [];
-        for (const q of group.qs) scratch[q] = new Float64Array(4);
-        let prefix;
-        for (let j = start+1; j < wire.length; j++) {
-          const signal = parityResponse(group.steps,ops,batch,wire,start,j,wire.length,scratch);
-          if (prefix !== undefined) parity.set(wire[j],{signal,prefix});
-          prefix = signal;
-          advance(group.steps.length);
-        }
-      }
-    }
+    const wire = Array.from({length:n},(_,q) => q);
     const b4 = bloch.map((r,q) => {
       const other = (q+1)%n;
-      const zz = n === 1 ? 1 : joint.get(q)?.zz ?? (r[2]*bloch[other][2]+(links[q].get(other) ?? 0));
-      return [...r,zz];
+      return [...r,n === 1 ? 1 : r[2]*bloch[other][2]+(links[q].get(other) ?? 0)];
     });
     const corrections = observables(h,b4);
     for (let q = 0; q < n; q++) {
-      // Only apply a learned correction to the part of each wire's
-      // variance unexplained by the local and pair features.
       const v = bloch[q];
-      const residual = joint.has(q) ? 0 : Math.max(0,1-explained[q]-v[0]*v[0]-v[1]*v[1]-v[2]*v[2]);
+      const residual = Math.max(0,1-explained[q]-v[0]*v[0]-v[1]*v[1]-v[2]*v[2]);
       for (let j = 0; j < 3; j++) v[j] += residual*corrections[q][j];
       const length = Math.hypot(...v);
       if (length > 1) for (let j = 0; j < 3; j++) v[j] /= length;
     }
+    const prefix = preparePrefix(h);
     prepare(n);
-    const decoder = [];
     const prepared = prepareReadout(h);
-    for (let i = 0; i < n; i++) {
-      const q = wire[i], z = bloch[q][2], inputs = [];
-      const row = {z,inputs,joint:joint.get(q),parity:parity.get(q),first:first.has(q)};
-      if (!row.joint) {
-        let total = 0;
-        for (const [parent,c] of links[q]) {
-          if (seen[parent] !== 2 || !c) continue;
-          const a = bloch[parent][2];
-          if (Math.abs(a) >= 1) continue;
-          const weight = Math.abs(c)/Math.sqrt(1-a*a);
-          total += weight;
-          inputs.push({parent,weight,covariance:c,parentZ:a});
-        }
-        for (const edge of inputs) edge.weight /= total;
+    const decoder = wire.map(q => {
+      const inputs = [];
+      let total = 0;
+      for (const [parent,c] of links[q]) {
+        if (parent >= q || !c) continue;
+        const a = bloch[parent][2];
+        if (Math.abs(a) >= 1) continue;
+        const weight = Math.abs(c)/Math.sqrt(1-a*a);
+        total += weight;
+        inputs.push({parent,weight,covariance:c,parentZ:a});
       }
-      seen[q] = 2;
-      if (inputs.length || row.joint || row.parity) row.neural = prepared[q];
-      else row.base = readoutBit(prepared[q],(1+z)/2,(1-z)/2);
-      decoder.push(row);
-      if (!(i%256)) prepare(n+i);
-    }
+      for (const edge of inputs) edge.weight /= total;
+      if (!(q%256)) prepare(n+q);
+      return {z:bloch[q][2],inputs,neural:prepared[q]};
+    });
     prepare(2*n);
-    return {bloch,wire,decoder};
+    return {bloch,wire,decoder,prefix};
   }
 
   // Independent ideal operators only for the import diagnostic.
@@ -990,5 +882,5 @@ function createModel(pack) {
     return {rmse: Math.sqrt(sum/count), parameters};
   }
 
-  return {predict, unitary, reference, validate, encodeBatch, scan, mix, observables, readout, forward};
+  return {predict, unitary, reference, validate, encodeBatch, scan, mix, observables, readout, preparePrefix, forward};
 }

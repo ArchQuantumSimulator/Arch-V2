@@ -45,8 +45,12 @@ def compile_weights(state, frequencies, progress, label):
     network = {"tokens": _pack(token)}
     heads = state["edge_bias_proj.bias"].numel()
     mixers = sum(k.startswith("final_mixers.") and k.endswith(".qkv.weight") for k in state)
+    blocks = sum(k.startswith("readout_blocks.") and k.endswith(".qkv.weight") for k in state)
+    if not blocks:
+        raise ValueError("This checkpoint lacks the causal measurement decoder")
     for key, size in [("ket0_state", dim), ("pos_scale", 1), ("neural_readout_scale", 1),
-                      ("obs_residual_scale", 1)]:
+                      ("obs_residual_scale", 1), ("bit_bos", dim), ("bit_emb.weight", 2*dim),
+                      ("causal_readout_scale", 1)]:
         if state[key].numel() != size:
             raise ValueError(f"Incompatible {key}")
         network[key] = _pack(state[key])
@@ -59,6 +63,7 @@ def compile_weights(state, frequencies, progress, label):
         "op_2q.0": (width, 5*dim), "op_2q.2": (4*dim, width),
         "readout_mlp.0": (dim+2,), "readout_mlp.1": (width, dim+2),
         "readout_mlp.3": (2, width),
+        "branch_in_proj": (dim, 2), "readout_norm": (dim,), "readout_head": (2, dim),
         "obs_head.0": (dim+4,), "obs_head.1": (width, dim+4), "obs_head.3": (8, width),
         "edge_bias_proj": (heads, dim),
     }
@@ -67,14 +72,23 @@ def compile_weights(state, frequencies, progress, label):
         for key, shape in [("ln1", (dim,)), ("ln2", (dim,)), ("qkv", (3*dim, dim)),
                            ("proj", (dim, dim)), ("fc1", (width, dim)), ("fc2", (dim, width))]:
             layers[prefix+key] = shape
+    for i in range(blocks):
+        prefix = f"readout_blocks.{i}."
+        for key in ("ln1", "ln_s", "ln_cross", "ln2"):
+            layers[prefix+key] = (dim,)
+        for key, shape in [("qkv", (3*dim, dim)), ("proj", (dim, dim)),
+                           ("cq", (dim, dim)), ("ckv", (2*dim, dim)), ("cproj", (dim, dim)),
+                           ("fc1", (width, dim)), ("fc2", (dim, width))]:
+            layers[prefix+key] = shape
     for key, shape in layers.items():
         w = state[key+".weight"]
-        b = (w.new_zeros(shape[0]) if key.endswith((".qkv", ".proj")) else state[key+".bias"])
+        b = (w.new_zeros(shape[0]) if key.endswith((".qkv", ".proj", ".cq", ".ckv", ".cproj"))
+             else state[key+".bias"])
         if w.shape != shape or b.shape != (shape[0],):
             raise ValueError(f"Incompatible layer {key}")
         network[key] = {"weight": _pack(w), "bias": _pack(b)}
     result = {
-        "format": "arch-v2-neural-2",
+        "format": "arch-v2-neural-3",
         "label": label[:120],
         "epoch": int(progress.get("epoch", 0)),
         "step": int(progress.get("global_step", 0)),
@@ -83,6 +97,7 @@ def compile_weights(state, frequencies, progress, label):
         "dim": dim,
         "attentionHeads": heads,
         "mixers": mixers,
+        "readoutBlocks": blocks,
         "network": network,
         "heads": [],
     }

@@ -86,7 +86,7 @@ c = measure q;`,
 };
 let program, result, worker, previewTimer, toastTimer;
 let active, candidate, previous, issue;
-let zoom = 1, settings = {mode:"learned", seed:42, readout:"auto"};
+let zoom = 1, settings = {mode:"learned", seed:42};
 function load(key, fallback) {
   try { return JSON.parse(localStorage.getItem("arch-v2."+key)) ?? fallback; }
   catch { return fallback; }
@@ -176,7 +176,7 @@ $("history").onclick = e => {
   const button = e.target.closest("[data-history]");
   if (!button) return;
   const {name, source, settings:config, shots} = historyList[button.dataset.history];
-  settings = {...config};
+  settings = {mode:config.mode,seed:config.seed};
   $("shots").value = shots;
   page("sim");
   setSource(name, source, false);
@@ -253,6 +253,7 @@ readFile("weightFile", async file => {
 const workerURL = URL.createObjectURL(new Blob([`"use strict";
   ${gelu.toString()}
   ${readoutBit.toString()}
+  ${prefixDecoder.toString()}
   ${createModel.toString()}
   ${conditionalProbabilities.toString()}
   ${simulate.toString()}
@@ -260,7 +261,7 @@ const workerURL = URL.createObjectURL(new Blob([`"use strict";
   onmessage = ({data}) => {
     try {
       if (data.pack) model = createModel(data.pack);
-      const result = simulate(model, data.program, data.settings, progress => postMessage({progress}));
+      const {distribution,...result} = simulate(model, data.program, data.settings, progress => postMessage({progress}));
       postMessage({result});
     } catch (error) { postMessage({error: error.message}); }
   };`],{type:"text/javascript"}));
@@ -282,7 +283,7 @@ function showProgress({stage, done, total, status, completedShots, states, sampl
     if (!completedShots) {
       text = "Sampling bit "+number(samplingBit)+" of "+number(program.n)+" · "+number(shots)+" shots";
     } else if (completedShots === shots) {
-      text = number(shots)+" shots complete · "+number(states)+" states listed";
+      text = number(shots)+" shots complete · "+number(states)+" states observed";
     } else {
       text = number(completedShots)+" / "+number(shots)+" shots complete";
     }
@@ -322,14 +323,8 @@ function clearResult(message = "") {
   for (const id of ["csv","inspect","states","metric","wire"]) $(id).disabled = true;
   $("chart").textContent = message ? "Run the circuit to refresh the distribution." : "";
 }
-function showShots({measurements, rows, shots}) {
-  let best, ties = 0;
-  for (const row of measurements ?? rows) {
-    if (!best || row.count > best.count) {
-      best = row;
-      ties = 1;
-    } else if (row.count === best.count) ties++;
-  }
+function showShots({mostFrequent:best, shots}) {
+  const {ties} = best;
   const label = shots === 1 ? "Shot result" : ties > 1 ? "Tied for first" : "Most frequent";
   const frequency = (best.count / shots).toLocaleString("en-US", {
     style:"percent", maximumFractionDigits:2, maximumSignificantDigits:4,
@@ -349,7 +344,8 @@ function drawResult() {
   showShots(result);
   drawChart(result);
   drawSphere(result);
-  $("notice").textContent = program.deferred ? "Deferred measurement" : result.complete ? "" : "Observed states";
+  $("notice").textContent = result.otherShots ? number(result.otherShots)+" shots outside the basis list" :
+    program.deferred ? "Deferred measurement" : "";
   const time = ms => ms < 1000 ? Math.max(.1,ms).toFixed(1)+" ms" : (ms/1000).toFixed(2)+" s";
   $("inference").textContent = "Inference "+time(result.inferenceMs);
   $("duration").innerHTML = icon("clock") + time(result.runtime)+" total";
@@ -385,7 +381,7 @@ function run(save = false) {
     markBusy(false);
     drawResult();
     if (save) {
-      historyList.unshift({...entry, n:program.n, outcomes:result.measurements?.length ?? result.outcomes,
+      historyList.unshift({...entry, n:program.n, outcomes:result.measurementOutcomes ?? result.outcomes,
         label:active.pack.label, step:active.pack.step, time:Date.now()});
       if (!store("history",historyList)) toast("Storage full. This run is in session history only.");
     }
@@ -536,7 +532,7 @@ $("examples").onclick = e => {
   if (!e.target.matches("button")) return;
   const name = e.target.textContent;
   toggleMenu(false);
-  setSource(name,presets[name],!name.startsWith("New circuit") && settings.readout !== "all");
+  setSource(name,presets[name],!name.startsWith("New circuit"));
 };
 document.addEventListener("click",e => { if (!e.target.closest(".menu-wrap")) toggleMenu(false); });
 $("open").onclick = () => $("qasmFile").click();
@@ -580,15 +576,13 @@ $("settings").onclick = () => {
   dialog("Run settings",`<form id="config">
     <label>Gate prediction<select id="mode"><option value="learned">Neural · orthonormalized</option><option value="raw">Neural · raw operators</option></select></label>
     <p>Both modes run the full circuit through the network once. Orthonormalization stabilizes the predicted local operators. Raw mode uses them directly.</p>
-    <label>Readout<select id="readout"><option value="auto">Indexed predictions</option><option value="all">Full export · all 2ⁿ rows</option></select></label>
-    <p>Indexed mode plots all observed results. View states can look up or page through any of the 2ⁿ predictions. Full export builds all 2ⁿ rows in memory and can exhaust the browser. This choice only affects reporting.</p>
+    <p>All shots count. The chart and CSV keep up to 32 observed states with the highest predicted probabilities. Their original probabilities and magnitudes stay unchanged.</p>
     <label>Sampling seed<input id="seed" type="number" step="1" value="${settings.seed}" required></label>
     <button class="primary">Apply settings</button></form>`);
   $("mode").value = settings.mode;
-  $("readout").value = settings.readout === "all" ? "all" : "auto";
   $("config").onsubmit = e => {
     e.preventDefault();
-    settings = {mode:$("mode").value,readout:$("readout").value,seed:$("seed").valueAsNumber};
+    settings = {mode:$("mode").value,seed:$("seed").valueAsNumber};
     cancel();
     clearResult("Settings changed");
     preview();
@@ -607,7 +601,7 @@ $("guide").onclick = () => {
     <h3>OpenQASM 2.0 and 3.0</h3>
     <p>The header sets the version. Use the 3.0 GHZ example for typed registers, controls and loops. Single-bit if / else gates use deferred measurement as in the teleportation example. The diagram and estimated Bloch vectors describe the circuit before final measurement. General classical programs, wire reuse after measurement and hardware timing are outside this subset.</p>
     <h3>Neural execution</h3>
-    <p>Shots count observations. When every result occurs once, select Magnitude to compare the square roots of the predicted probabilities. The range covers all listed states. Page through the chart or choose View states → All states to look up any bitstring. Point to a numbered bar for its full bitstring.</p>
+    <p>The chart and CSV keep the 32 observed basis states with the highest predicted probabilities. Magnitude is the square root of that probability. Each value keeps its original scale. The shot summary includes every shot. Classical shots groups all measurements before showing the 32 most frequent classical results.</p>
     <p>The network processes the circuit once. The measurement head uses the bits already drawn to predict the next bit. Shots that share those bits reuse the prediction. The estimates can miss correlations across several wires. Stop cancels a running job.</p>
     <p>Weights, source and history stay in this browser when storage is available. Save QASM and export weights for portable copies.</p>`);
 };
@@ -619,54 +613,29 @@ function exportCSV() {
 $("csv").onclick = exportCSV;
 function states(bits = "") {
   if (!result) return;
-  dialog("Basis states",`<div class="actions">
-    <select id="whichStates" aria-label="States to display">
-      <option value="results">${result.complete ? "Exported states" : "Observed states"}</option>
-      <option value="all">All 2^${result.distribution.wire.length} states</option>
-    </select>
+  const classical = $("metric").value === "classical";
+  const data = classical ? result.measurements : result.rows;
+  const mapped = !classical && result.measurements;
+  const total = classical ? result.measurementOutcomes : result.outcomes;
+  const otherShots = result.shots-data.reduce((sum,r) => sum+r.count,0);
+  const summary = classical ? "Ranked by total shots" : "Ranked by predicted probability";
+  dialog(classical ? "Classical shots" : "Observed basis states",`<div class="actions">
     <input id="filter" type="search" placeholder="Filter bits" aria-label="Filter bits" value="${bits}">
-    <button class="outline" id="saveCSV" title="Download rows returned by this run">${icon("download")} Run CSV</button></div>
-    <p id="rowCount"></p><div class="table-list"><table>
-    <thead><tr><th>State</th>${result.measurements ? "<th>Readout</th>" : ""}<th>Shots</th><th>Predicted probability</th><th>Magnitude</th><th>ln P</th></tr></thead>
-    <tbody id="rows"></tbody></table></div><div class="actions" id="pages"></div>`,true);
+    <button class="outline" id="saveCSV" title="Download the ranked basis states">${icon("download")} Basis CSV</button></div>
+    <p>${summary} · ${data.length} of ${number(total)} observed · ${number(otherShots)} shots outside this list</p>
+    <div class="table-list"><table>
+    <thead><tr><th>${classical ? "Readout" : "State"}</th>${mapped ? "<th>Readout</th>" : ""}<th>Shots</th>
+    ${classical ? "" : "<th>Predicted probability</th><th>Magnitude</th><th>ln P</th>"}</tr></thead>
+    <tbody id="rows"></tbody></table></div><p id="rowCount"></p>`,true);
   $("saveCSV").onclick = exportCSV;
-  const distribution = result.distribution, width = distribution.wire.length;
-  const counts = new Map(result.rows.map(r => [r.bits,r.count]));
-  const pageSize = 100n;
-  function render(offset = 0n) {
+  function render() {
     const filter = $("filter").value.trim();
-    const all = $("whichStates").value === "all";
-    const field = $("metric").value === "classical" ? "classical" : "bits";
-    let visible = [], total;
-    if (all) {
-      const remaining = width-filter.length;
-      total = remaining < 0 || /[^01]/.test(filter) ? 0n : 1n << BigInt(remaining);
-      for (let i = offset; i < total && i < offset+pageSize; i++) {
-        const word = filter+(remaining ? i.toString(2).padStart(remaining,"0") : "");
-        visible.push(predictWord(distribution,word,counts.get(word) || 0));
-      }
-    } else {
-      const data = result.rows.filter(r => r[field].includes(filter));
-      total = BigInt(data.length);
-      visible = data.slice(Number(offset),Number(offset+pageSize));
-    }
-    const upper = offset+BigInt(visible.length);
-    $("rowCount").textContent = total ? number(offset+1n)+"–"+number(upper)+" of "+number(total)+" matching" :
-      all ? "Enter a binary prefix or complete bitstring." : "No matching results. Select all states to include zero-shot predictions.";
-    $("rows").innerHTML = visible.map(r => `<tr><td>${r.bits}</td>${result.measurements ? `<td>${r.classical}</td>` : ""}<td>${number(r.count)}</td><td>${decimalPrediction(r.logP)}</td><td>${decimalPrediction(r.logP/2)}</td><td>${r.logP}</td></tr>`).join("");
-    $("pages").innerHTML = total <= pageSize ? "" : `<button class="outline" id="backPage" ${offset ? "" : "disabled"}>Previous</button>
-      <button class="outline" id="nextPage" ${upper < total ? "" : "disabled"}>Next</button>`;
-    if ($("backPage")) {
-      $("backPage").onclick = () => render(offset-pageSize);
-      $("nextPage").onclick = () => render(offset+pageSize);
-    }
+    const visible = data.filter(r => r.bits.includes(filter));
+    $("rowCount").textContent = visible.length ? "" : "No matching results in this list.";
+    $("rows").innerHTML = visible.map(r => `<tr><td>${r.bits}</td>${mapped ? `<td>${r.classical}</td>` : ""}<td>${number(r.count)}</td>
+      ${classical ? "" : `<td>${decimalPrediction(r.logP)}</td><td>${decimalPrediction(r.logP/2)}</td><td>${r.logP}</td>`}</tr>`).join("");
   }
-  $("whichStates").onchange = () => {
-    $("filter").placeholder = $("whichStates").value === "all" ? "Binary prefix or exact word" : "Filter bits";
-    $("filter").value = "";
-    render();
-  };
-  $("filter").oninput = () => render();
+  $("filter").oninput = render;
   render();
 }
 $("chart").onclick = e => { const b = e.target.closest("[data-bits]"); if (b) states(b.dataset.bits); };
@@ -694,7 +663,7 @@ try {
 }
 const draft = load("draft",null);
 if (draft) {
-  settings = draft.settings;
+  settings = {mode:draft.settings.mode,seed:draft.settings.seed};
   $("shots").value = draft.shots || 4096;
   const startup = draft.source === presets["Phase interference"] && draft.shots === 4096;
   setSource(draft.name,draft.source,startup);

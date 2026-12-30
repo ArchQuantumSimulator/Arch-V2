@@ -329,7 +329,6 @@ h2 small { color: var(--muted); font-size: 14px; font-weight: 470; margin-left: 
 #chartPages:not([hidden]) { display: inline-flex; }
 #chartPages button { min-width: 26px; padding: 2px; color: var(--accent); font-size: 21px; }
 #rowCount { overflow-wrap: anywhere; }
-#whichStates { max-width: 100%; }
 #legend { gap: 8px; }
 #legend::before { content: ""; width: 9px; height: 9px; border-radius: 3px; background: #a98bff; }
 #states { padding: 4px 6px; gap: 5px; color: var(--accent); font-size: 12px; }
@@ -387,7 +386,6 @@ th { background: var(--control); color: var(--secondary); top: 0; position: stic
 th, td { padding: 10px 12px; border-bottom: 1px solid var(--edge); }
 td { font: 13px var(--mono); }
 th:first-child,td:first-child { text-align: left; color: var(--accent); }
-#pages:not(:empty) { margin-top: 14px; justify-content: end; }
 #toast { position: fixed; z-index: 10; bottom: 24px; left: 50%; transform: translateX(-50%); width: max-content;
   max-width: 90vw; padding: 13px 20px; border: 1px solid var(--edge); border-radius: 9px;
   background: var(--control); box-shadow: 0 8px 22px #0004; color: var(--text); pointer-events: none; }
