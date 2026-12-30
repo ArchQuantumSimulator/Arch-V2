@@ -29,9 +29,123 @@ function readoutBit({head,mean,sumSquares,projection},p,one,causalOdds = 0) {
 
 // The SIMD implementation follows the checkpoint's float32 precision. Its
 // scratch space is proportional to register width. No output rows live here.
+// When WebAssembly is unavailable and lanes === 4, fall back to a 4-lane
+// weight-sharing JS batch kernel with identical causal equations.
 function acceleratedPrefix(context,lanes = 1) {
-  if (typeof WebAssembly === "undefined" || typeof prefixKernel !== "function") return;
   const {n,dim,width,attentionHeads,blocks,causalScale} = context;
+  function jsBatch4() {
+    const L = 4, span = dim/attentionHeads, scale = 1/Math.sqrt(span);
+    const {exp,sqrt} = Math;
+    const cache = blocks.map(() => Array.from({length:L}, () => new Float64Array(2*dim*n)));
+    const xs = Array.from({length:L}, () => new Float64Array(dim));
+    const norms = Array.from({length:L}, () => new Float64Array(dim));
+    const qkvs = Array.from({length:L}, () => new Float64Array(3*dim));
+    const hids = Array.from({length:L}, () => new Float64Array(width));
+    const mixs = Array.from({length:L}, () => new Float64Array(dim));
+    const scores = new Float64Array(n), odds = new Float64Array(L);
+    const {base,bos,bitEmb,input,norm,head} = context;
+
+    function normalize4({weight,bias}) {
+      for (let b = 0; b < L; b++) {
+        const x = xs[b], y = norms[b];
+        let sum = 0, variance = 0;
+        for (let j = 0; j < dim; j++) sum += x[j];
+        const mean = sum/dim;
+        for (let j = 0; j < dim; j++) { const d = x[j]-mean; variance += d*d; }
+        const inv = 1/sqrt(variance/dim+1e-5);
+        for (let j = 0; j < dim; j++) y[j] = (x[j]-mean)*inv*weight[j]+bias[j];
+      }
+    }
+
+    function linear4({weight,bias},srcs,outs,residual = false) {
+      const s0 = srcs[0], s1 = srcs[1], s2 = srcs[2], s3 = srcs[3];
+      const o0 = outs[0], o1 = outs[1], o2 = outs[2], o3 = outs[3];
+      const length = s0.length, rows = bias.length;
+      for (let i = 0, k = 0; i < rows; i++) {
+        let v0 = bias[i], v1 = v0, v2 = v0, v3 = v0;
+        for (let j = 0; j < length; j++) {
+          const w = weight[k++];
+          v0 += w*s0[j]; v1 += w*s1[j]; v2 += w*s2[j]; v3 += w*s3[j];
+        }
+        if (residual) {
+          o0[i] += v0; o1[i] += v1; o2[i] += v2; o3[i] += v3;
+        } else {
+          o0[i] = v0; o1[i] = v1; o2[i] = v2; o3[i] = v3;
+        }
+      }
+    }
+
+    function attend1(qkv,kv,count,mixed) {
+      mixed.fill(0);
+      for (let start = 0; start < dim; start += span) {
+        const end = start+span;
+        let max = -Infinity, sum = 0;
+        for (let r = 0, at = 0; r < count; r++, at += 2*dim) {
+          let dot = 0, j = start;
+          for (; j+3 < end; j += 4) {
+            dot += qkv[j]*kv[at+j] + qkv[j+1]*kv[at+j+1] + qkv[j+2]*kv[at+j+2] + qkv[j+3]*kv[at+j+3];
+          }
+          for (; j < end; j++) dot += qkv[j]*kv[at+j];
+          const sc = dot*scale;
+          scores[r] = sc;
+          if (sc > max) max = sc;
+        }
+        for (let r = 0, at = dim; r < count; r++, at += 2*dim) {
+          const v = exp(scores[r]-max);
+          sum += v;
+          let j = start;
+          for (; j+3 < end; j += 4) {
+            mixed[j] += v*kv[at+j]; mixed[j+1] += v*kv[at+j+1];
+            mixed[j+2] += v*kv[at+j+2]; mixed[j+3] += v*kv[at+j+3];
+          }
+          for (; j < end; j++) mixed[j] += v*kv[at+j];
+        }
+        const inv = 1/sum;
+        for (let j = start; j < end; j++) mixed[j] *= inv;
+      }
+    }
+
+    return (i,previous,logs) => {
+      const baseOff = i*dim;
+      for (let b = 0; b < L; b++) {
+        const x = xs[b], l = logs[2*b], r = logs[2*b+1];
+        const bit = (previous >> b) & 1, tokOff = bit*dim;
+        for (let j = 0; j < dim; j++) {
+          const token = i ? bitEmb[tokOff+j] : bos[j];
+          x[j] = base[baseOff+j]+token+input.bias[j]+input.weight[2*j]*l+input.weight[2*j+1]*r;
+        }
+      }
+      for (let blk = 0; blk < blocks.length; blk++) {
+        const block = blocks[blk], kvLanes = cache[blk];
+        normalize4(block.ln1);
+        linear4(block.qkv,norms,qkvs);
+        for (let b = 0; b < L; b++) {
+          const kv = kvLanes[b], qkv = qkvs[b];
+          kv.set(qkv.subarray(dim),i*2*dim);
+          attend1(qkv,kv,i+1,mixs[b]);
+        }
+        linear4(block.proj,mixs,xs,true);
+        normalize4(block.ln_cross);
+        linear4(block.cq,norms,qkvs);
+        for (let b = 0; b < L; b++) attend1(qkvs[b],block.cross,n,mixs[b]);
+        linear4(block.cproj,mixs,xs,true);
+        normalize4(block.ln2);
+        linear4(block.fc1,norms,hids);
+        for (let b = 0; b < L; b++) {
+          const hid = hids[b];
+          for (let j = 0; j < width; j++) hid[j] = gelu(hid[j]);
+        }
+        linear4(block.fc2,hids,xs,true);
+      }
+      normalize4(norm);
+      linear4(head,norms,qkvs);
+      for (let b = 0; b < L; b++) odds[b] = causalScale*(qkvs[b][0]-qkvs[b][1]);
+      return odds;
+    };
+  }
+  if (typeof WebAssembly === "undefined" || typeof prefixKernel !== "function") {
+    return lanes === 4 ? jsBatch4() : undefined;
+  }
   let wasm;
   try {
     if (!acceleratedPrefix.module) {
@@ -40,7 +154,7 @@ function acceleratedPrefix(context,lanes = 1) {
     }
     wasm = new WebAssembly.Instance(acceleratedPrefix.module,{math:{exp:Math.exp}}).exports;
   } catch (error) {
-    if (error instanceof WebAssembly.CompileError) return;
+    if (error instanceof WebAssembly.CompileError) return lanes === 4 ? jsBatch4() : undefined;
     throw error;
   }
   const start = wasm.__heap_base.value;
@@ -89,11 +203,11 @@ function acceleratedPrefix(context,lanes = 1) {
     reserve(lanes*2*dim*n);
   }
   // If the wasm heap cannot address the arrays, use the same JS equations.
-  if (offset > 2**32) return;
+  if (offset > 2**32) return lanes === 4 ? jsBatch4() : undefined;
   const pages = Math.ceil((offset-wasm.memory.buffer.byteLength)/65536);
   if (pages > 0) {
     try { wasm.memory.grow(pages); }
-    catch (error) { if (error instanceof RangeError) return; throw error; }
+    catch (error) { if (error instanceof RangeError) return lanes === 4 ? jsBatch4() : undefined; throw error; }
   }
   new Uint32Array(wasm.memory.buffer,start,header.length).set(header);
   const data = new Float32Array(wasm.memory.buffer);
@@ -151,17 +265,26 @@ function prefixDecoder(context) {
       const end = start+span;
       let max = -Infinity, sum = 0;
       for (let r = 0, at = 0; r < count; r++, at += 2*dim) {
-        let dot = 0;
-        for (let j = start; j < end; j++) dot += qkv[j]*kv[at+j];
+        let dot = 0, j = start;
+        for (; j+3 < end; j += 4) {
+          dot += qkv[j]*kv[at+j] + qkv[j+1]*kv[at+j+1] + qkv[j+2]*kv[at+j+2] + qkv[j+3]*kv[at+j+3];
+        }
+        for (; j < end; j++) dot += qkv[j]*kv[at+j];
         scores[r] = dot*scale;
         if (scores[r] > max) max = scores[r];
       }
       for (let r = 0, at = dim; r < count; r++, at += 2*dim) {
         const v = exp(scores[r]-max);
         sum += v;
-        for (let j = start; j < end; j++) mixed[j] += v*kv[at+j];
+        let j = start;
+        for (; j+3 < end; j += 4) {
+          mixed[j] += v*kv[at+j]; mixed[j+1] += v*kv[at+j+1];
+          mixed[j+2] += v*kv[at+j+2]; mixed[j+3] += v*kv[at+j+3];
+        }
+        for (; j < end; j++) mixed[j] += v*kv[at+j];
       }
-      for (let j = start; j < end; j++) mixed[j] /= sum;
+      const inv = 1/sum;
+      for (let j = start; j < end; j++) mixed[j] *= inv;
     }
   }
 
@@ -504,17 +627,18 @@ function createModel(pack) {
       }
       for (let j = 0; j < attentionHeads; j++) v[j] += edge[ids[i]][j];
     }
+    const posFreq = Float64Array.from({length:dim/2},(_,j) => Math.exp(-Math.log(10000)*(2*j)/dim));
     for (let q = 0; q < n; q++) {
-      for (let j = 0; j < dim; j += 2) {
-        const angle = q*Math.exp(-Math.log(10000)*j/dim);
-        rows[q][j] += posScale*Math.sin(angle);
-        rows[q][j+1] += posScale*Math.cos(angle);
+      for (let j = 0; j < dim/2; j++) {
+        const angle = q*posFreq[j];
+        rows[q][2*j] += posScale*Math.sin(angle);
+        rows[q][2*j+1] += posScale*Math.cos(angle);
       }
       for (const [r,v] of bias[q]) if (r > q) {
         for (let j = 0; j < attentionHeads; j++) v[j] = Math.tanh(v[j]*.5);
       }
     }
-    const scores = new Float64Array(n), keys = new Float64Array(n*dim), values = new Float64Array(n*dim);
+    const scores = new Float64Array(n), headKeys = new Float64Array(n*size), headValues = new Float64Array(n*size);
     function residual(delta) {
       for (let q = 0; q < n; q++) for (let j = 0; j < dim; j++) rows[q][j] += delta[q][j];
     }
@@ -522,29 +646,44 @@ function createModel(pack) {
       const prefix = "final_mixers."+layer+".";
       const qkv = dense(prefix+"qkv",rows.map(r => norm(prefix+"ln1",r)));
       const outputs = rows.map(() => new Float64Array(dim));
-      for (let q = 0; q < n; q++) {
-        keys.set(qkv[q].subarray(dim,2*dim),q*dim);
-        values.set(qkv[q].subarray(2*dim),q*dim);
-      }
-      for (let i = 0; i < n; i++) {
-        if (!(i%64)) progress((layer+i/n)/mixers);
-        const query = qkv[i], result = outputs[i];
-        for (let head = 0; head < attentionHeads; head++) {
-          const offset = head*size, end = offset+size;
-          for (let q = 0; q < n; q++) {
-            let v = 0;
-            for (let j = offset, p = q*dim; j < end; j++) v += query[j]*keys[p+j];
+      for (let head = 0; head < attentionHeads; head++) {
+        const offset = head*size;
+        for (let q = 0; q < n; q++) {
+          const row = qkv[q], base = q*size;
+          for (let k = 0; k < size; k++) {
+            headKeys[base+k] = row[dim+offset+k];
+            headValues[base+k] = row[2*dim+offset+k];
+          }
+        }
+        for (let i = 0; i < n; i++) {
+          if (!head && !(i%64)) progress((layer+i/n)/mixers);
+          const query = qkv[i], result = outputs[i], rowBias = bias[i];
+          for (let q = 0, p = 0; q < n; q++, p += size) {
+            let v = 0, k = 0;
+            for (; k+3 < size; k += 4) {
+              v += query[offset+k]*headKeys[p+k] + query[offset+k+1]*headKeys[p+k+1] +
+                   query[offset+k+2]*headKeys[p+k+2] + query[offset+k+3]*headKeys[p+k+3];
+            }
+            for (; k < size; k++) v += query[offset+k]*headKeys[p+k];
             scores[q] = v*factor;
           }
-          for (const [q,weight] of bias[i]) scores[q] += weight[head];
+          for (const [q,weight] of rowBias) scores[q] += weight[head];
           let max = -Infinity, sum = 0;
-          for (let q = 0; q < n; q++) max = Math.max(max,scores[q]);
-          for (let q = 0; q < n; q++) {
+          for (let q = 0; q < n; q++) if (scores[q] > max) max = scores[q];
+          for (let q = 0, p = 0; q < n; q++, p += size) {
             const w = Math.exp(scores[q]-max);
             sum += w;
-            for (let j = offset, p = q*dim; j < end; j++) result[j] += values[p+j]*w;
+            let k = 0;
+            for (; k+3 < size; k += 4) {
+              result[offset+k] += headValues[p+k]*w;
+              result[offset+k+1] += headValues[p+k+1]*w;
+              result[offset+k+2] += headValues[p+k+2]*w;
+              result[offset+k+3] += headValues[p+k+3]*w;
+            }
+            for (; k < size; k++) result[offset+k] += headValues[p+k]*w;
           }
-          for (let j = offset; j < end; j++) result[j] /= sum;
+          const inv = 1/sum;
+          for (let k = 0; k < size; k++) result[offset+k] *= inv;
         }
       }
       residual(dense(prefix+"proj",outputs));
@@ -607,11 +746,12 @@ function createModel(pack) {
   // completed circuit pass. Share them across shots and indexed queries.
   function preparePrefix(h) {
     const n = h.length/dim, base = h.slice(), blocks = [];
+    const posFreq = Float64Array.from({length:dim/2},(_,j) => Math.exp(-Math.log(10000)*(2*j)/dim));
     for (let q = 0; q < n; q++) {
-      for (let j = 0; j < dim; j += 2) {
-        const angle = q*Math.exp(-Math.log(10000)*j/dim);
-        base[q*dim+j] += Math.sin(angle);
-        base[q*dim+j+1] += Math.cos(angle);
+      for (let j = 0; j < dim/2; j++) {
+        const angle = q*posFreq[j];
+        base[q*dim+2*j] += Math.sin(angle);
+        base[q*dim+2*j+1] += Math.cos(angle);
       }
     }
     for (let i = 0; i < readoutBlocks; i++) {
@@ -659,6 +799,32 @@ function createModel(pack) {
     return m;
   }
 
+  // G[q,m,k] = product over wires j > q of <psi[j,m] | psi[j,k]>.
+  // The lower triangle is the conjugate of the upper triangle. Storing
+  // each pair once preserves all cross terms, including their phases.
+  function buildRight(psi,progress = () => {}) {
+    const n = psi.length, active = psi[0].length/4;
+    const right = new Array(n), size = active*(active+1);
+    const last = right[n-1] = new Float64Array(size);
+    for (let t = 0; t < size; t += 2) last[t] = 1;
+    for (let q = n-1; q > 0; q--) {
+      const v = psi[q], g = right[q], out = right[q-1] = new Float64Array(size);
+      let t = 0;
+      for (let a = 0; a < v.length; a += 4) {
+        for (let b = a; b < v.length; b += 4) {
+          const re = v[a]*v[b]+v[a+1]*v[b+1]+v[a+2]*v[b+2]+v[a+3]*v[b+3];
+          const im = v[a]*v[b+1]-v[a+1]*v[b]+v[a+2]*v[b+3]-v[a+3]*v[b+2];
+          out[t] = g[t]*re-g[t+1]*im;
+          out[t+1] = g[t]*im+g[t+1]*re;
+          t += 2;
+        }
+      }
+      progress(n-q);
+    }
+    progress(n);
+    return right;
+  }
+
   // project_readout_state in the training checkout. Complex numbers are
   // interleaved. Each wire emits both amplitudes for every model component.
   function projectReadout(h,progress = () => {}) {
@@ -679,29 +845,7 @@ function createModel(pack) {
     }
     normalize(weights,weights.length);
     for (const row of psi) normalize(row,4);
-
-    // G[q,m,k] = product over wires j > q of <psi[j,m] | psi[j,k]>.
-    // The lower triangle is the conjugate of the upper triangle. Storing
-    // each pair once preserves all cross terms, including their phases.
-    const right = new Array(n);
-    const size = components*(components+1);
-    const last = right[n-1] = new Float64Array(size);
-    for (let t = 0; t < size; t += 2) last[t] = 1;
-    for (let q = n-1; q > 0; q--) {
-      const v = psi[q], g = right[q], out = right[q-1] = new Float64Array(size);
-      let t = 0;
-      for (let a = 0; a < v.length; a += 4) {
-        for (let b = a; b < v.length; b += 4) {
-          const re = v[a]*v[b]+v[a+1]*v[b+1]+v[a+2]*v[b+2]+v[a+3]*v[b+3];
-          const im = v[a]*v[b+1]-v[a+1]*v[b]+v[a+2]*v[b+3]-v[a+3]*v[b+2];
-          out[t] = g[t]*re-g[t+1]*im;
-          out[t+1] = g[t]*im+g[t+1]*re;
-          t += 2;
-        }
-      }
-      progress(n-q);
-    }
-    progress(n);
+    const right = buildRight(psi,progress);
     return {psi,weights,right};
   }
 
@@ -767,233 +911,386 @@ function createModel(pack) {
     return parts.values();
   }
 
-  // The training adapter's coherent addition of paths with identical
-  // outputs. The network emits the complex matrix for each operation.
-  // A contiguous slice represents all amplitudes sharing the same prefix.
-  // No prefix probability table or energy threshold is used.
-  function learnedAmplitudes({wires,steps},rows,bloch,advance) {
-    const stride = new Map(wires.map((q,i) => [q,2**(wires.length-i)]));
-    const data = new Float64Array(2*2**wires.length);
-    const v = new Float64Array(8);
-    data[0] = 1;
-    let done = 0;
-    for (const {qs:[a,b],matrix:g} of steps) {
-      const s = stride.get(a), t = stride.get(b);
-      if (b === undefined) {
-        for (let k = 0; k < data.length; k += 2*s) {
-          for (let i = k; i < k+s; i += 2) {
-            const j = i+s, x = data[i], y = data[i+1], z = data[j], w = data[j+1];
-            data[i]   = g[0]*x-g[4]*y+g[1]*z-g[5]*w;
-            data[i+1] = g[0]*y+g[4]*x+g[1]*w+g[5]*z;
-            data[j]   = g[2]*x-g[6]*y+g[3]*z-g[7]*w;
-            data[j+1] = g[2]*y+g[6]*x+g[3]*w+g[7]*z;
-          }
-        }
+  // Closed-form 2x2 complex SVD: M_ij = s1 * u1_i * v1_j + z * u2_i * v2_j
+  // with unit-norm u1, v1, u2, v2 and s1 >= |z| >= 0.
+  function svd2x2(m00r,m00i,m01r,m01i,m10r,m10i,m11r,m11i) {
+    const a = m00r*m00r+m00i*m00i+m10r*m10r+m10i*m10i;
+    const b = m01r*m01r+m01i*m01i+m11r*m11r+m11i*m11i;
+    if (!(a+b > 0)) {
+      return {s1:0,zr:0,zi:0,
+        u10r:1,u10i:0,u11r:0,u11i:0, v10r:1,v10i:0,v11r:0,v11i:0,
+        u20r:0,u20i:0,u21r:1,u21i:0, v20r:0,v20i:0,v21r:1,v21i:0};
+    }
+    const hr = m00r*m01r+m00i*m01i+m10r*m11r+m10i*m11i;
+    const hi = m00r*m01i-m00i*m01r+m10r*m11i-m10i*m11r;
+    const hAbs = Math.hypot(hr,hi);
+    let w10r,w10i,w11r,w11i;
+    if (hAbs === 0) {
+      if (a >= b) { w10r = 1; w10i = 0; w11r = 0; w11i = 0; }
+      else { w10r = 0; w10i = 0; w11r = 1; w11i = 0; }
+    } else {
+      const d = 0.5*(a-b), rad = Math.hypot(d,hAbs);
+      if (d >= 0) {
+        const top = rad+d, inv = 1/Math.hypot(top,hAbs);
+        w10r = top*inv; w10i = 0; w11r = hr*inv; w11i = -hi*inv;
       } else {
-        const lo = Math.min(s,t), hi = Math.max(s,t), offset = [0,t,s,s+t];
-        for (let base = 0; base < data.length; base += 2*hi) {
-          for (let k = base; k < base+hi; k += 2*lo) {
-            for (let i = k; i < k+lo; i += 2) {
-              for (let j = 0; j < 4; j++) {
-                v[2*j] = data[i+offset[j]];
-                v[2*j+1] = data[i+offset[j]+1];
-              }
-              for (let r = 0; r < 4; r++) {
-                let x = 0, y = 0;
+        const bot = rad-d, inv = 1/Math.hypot(hAbs,bot);
+        w10r = hr*inv; w10i = hi*inv; w11r = bot*inv; w11i = 0;
+      }
+    }
+    const w20r = -w11r, w20i = w11i, w21r = w10r, w21i = -w10i;
+    let u10r = m00r*w10r-m00i*w10i+m01r*w11r-m01i*w11i;
+    let u10i = m00r*w10i+m00i*w10r+m01r*w11i+m01i*w11r;
+    let u11r = m10r*w10r-m10i*w10i+m11r*w11r-m11i*w11i;
+    let u11i = m10r*w10i+m10i*w10r+m11r*w11i+m11i*w11r;
+    const s1 = Math.hypot(u10r,u10i,u11r,u11i);
+    if (s1 > 0) { u10r /= s1; u10i /= s1; u11r /= s1; u11i /= s1; }
+    else { u10r = 1; u10i = 0; u11r = 0; u11i = 0; }
+    const u20r = -u11r, u20i = u11i, u21r = u10r, u21i = -u10i;
+    const t0r = m00r*w20r-m00i*w20i+m01r*w21r-m01i*w21i;
+    const t0i = m00r*w20i+m00i*w20r+m01r*w21i+m01i*w21r;
+    const t1r = m10r*w20r-m10i*w20i+m11r*w21r-m11i*w21i;
+    const t1i = m10r*w20i+m10i*w20r+m11r*w21i+m11i*w21r;
+    const zr = u20r*t0r+u20i*t0i+u21r*t1r+u21i*t1i;
+    const zi = u20r*t0i-u20i*t0r+u21r*t1i-u21i*t1r;
+    return {
+      s1, zr, zi,
+      u10r, u10i, u11r, u11i, v10r:w10r, v10i:-w10i, v11r:w11r, v11i:-w11i,
+      u20r, u20i, u21r, u21i, v20r:w20r, v20i:-w20i, v21r:w21r, v21i:-w21i,
+    };
+  }
+
+  // Coherent bounded-rank neural spinor projection for every circuit width.
+  // All gate transformations come strictly from the synthesized neural heads,
+  // outputting {psi, weights, right} directly for the projection decoder.
+  function projectSpinors({wires,steps},advance) {
+    const m = wires.length;
+    if (m === 1) {
+      let a0r = 1, a0i = 0, a1r = 0, a1i = 0;
+      for (const {matrix:g} of steps) {
+        const n0r = g[0]*a0r-g[4]*a0i+g[1]*a1r-g[5]*a1i;
+        const n0i = g[0]*a0i+g[4]*a0r+g[1]*a1i+g[5]*a1r;
+        const n1r = g[2]*a0r-g[6]*a0i+g[3]*a1r-g[7]*a1i;
+        const n1i = g[2]*a0i+g[6]*a0r+g[3]*a1i+g[7]*a1r;
+        const norm = Math.hypot(n0r,n0i,n1r,n1i);
+        if (!(norm > 0) || !Number.isFinite(norm)) throw Error("Invalid learned operator output.");
+        a0r = n0r/norm; a0i = n0i/norm; a1r = n1r/norm; a1i = n1i/norm;
+      }
+      advance(1);
+      return {
+        psi:[new Float64Array([a0r,a0i,a1r,a1i])],
+        weights:new Float64Array([1,0]),
+        right:[new Float64Array([1,0])],
+        truncated:false,
+      };
+    }
+
+    if (m <= 16 && (1 << m) <= components) {
+      const stride = new Map(wires.map((q,i) => [q,1 << (m-i)]));
+      const data = new Float64Array(2*(1 << m));
+      const v = new Float64Array(8);
+      data[0] = 1;
+      for (const {qs:[a,b],matrix:g} of steps) {
+        const s = stride.get(a), t = stride.get(b);
+        if (b === undefined) {
+          for (let k = 0; k < data.length; k += 2*s) {
+            for (let i = k; i < k+s; i += 2) {
+              const j = i+s, x = data[i], y = data[i+1], z = data[j], w = data[j+1];
+              data[i]   = g[0]*x-g[4]*y+g[1]*z-g[5]*w;
+              data[i+1] = g[0]*y+g[4]*x+g[1]*w+g[5]*z;
+              data[j]   = g[2]*x-g[6]*y+g[3]*z-g[7]*w;
+              data[j+1] = g[2]*y+g[6]*x+g[3]*w+g[7]*z;
+            }
+          }
+        } else {
+          const lo = Math.min(s,t), hi = Math.max(s,t), offset = [0,t,s,s+t];
+          for (let base = 0; base < data.length; base += 2*hi) {
+            for (let k = base; k < base+hi; k += 2*lo) {
+              for (let i = k; i < k+lo; i += 2) {
                 for (let j = 0; j < 4; j++) {
-                  const re = g[4*r+j], im = g[16+4*r+j];
-                  x += re*v[2*j]-im*v[2*j+1];
-                  y += re*v[2*j+1]+im*v[2*j];
+                  v[2*j] = data[i+offset[j]];
+                  v[2*j+1] = data[i+offset[j]+1];
                 }
-                data[i+offset[r]] = x;
-                data[i+offset[r]+1] = y;
+                for (let r = 0; r < 4; r++) {
+                  let x = 0, y = 0;
+                  for (let j = 0; j < 4; j++) {
+                    const re = g[4*r+j], im = g[16+4*r+j];
+                    x += re*v[2*j]-im*v[2*j+1];
+                    y += re*v[2*j+1]+im*v[2*j];
+                  }
+                  data[i+offset[r]] = x;
+                  data[i+offset[r]+1] = y;
+                }
               }
             }
           }
         }
+        let mass = 0;
+        for (let i = 0; i < data.length; i++) mass += data[i]*data[i];
+        if (!(mass > 0) || !Number.isFinite(mass)) throw Error("Invalid learned operator output.");
+        const norm = 1/Math.sqrt(mass);
+        for (let i = 0; i < data.length; i++) data[i] *= norm;
       }
-      let mass = 0;
-      for (let i = 0; i < data.length; i++) mass += data[i]*data[i];
-      if (!(mass > 0) || !Number.isFinite(mass)) throw Error("Invalid learned operator output.");
-      advance(++done/(steps.length+wires.length));
-      const norm = 1/Math.sqrt(mass);
-      for (let i = 0; i < data.length; i++) data[i] *= norm;
-    }
-    let previous;
-    for (const q of wires) {
-      const step = stride.get(q);
-      let x = 0, y = 0, z = 0;
-      for (let k = 0; k < data.length; k += 2*step) {
-        for (let i = k; i < k+step; i += 2) {
-          const a = data[i], b = data[i+1], c = data[i+step], d = data[i+step+1];
-          x += a*c+b*d;
-          y += a*d-b*c;
-          z += a*a+b*b-c*c-d*d;
+      const s0 = 1 << m, s1 = 1 << (m-1), tails = 1 << (m-2);
+      const terms = [];
+      for (let tail = 0; tail < tails; tail++) {
+        const base = 2*tail;
+        const svd = svd2x2(
+          data[base],data[base+1],
+          data[base+s1],data[base+s1+1],
+          data[base+s0],data[base+s0+1],
+          data[base+s0+s1],data[base+s0+s1+1],
+        );
+        if (svd.s1 > 0) {
+          terms.push({wr:svd.s1,wi:0,tail,
+            u0r:svd.u10r,u0i:svd.u10i,u1r:svd.u11r,u1i:svd.u11i,
+            v0r:svd.v10r,v0i:svd.v10i,v1r:svd.v11r,v1i:svd.v11i});
+        }
+        if (svd.zr !== 0 || svd.zi !== 0) {
+          terms.push({wr:svd.zr,wi:svd.zi,tail,
+            u0r:svd.u20r,u0i:svd.u20i,u1r:svd.u21r,u1i:svd.u21i,
+            v0r:svd.v20r,v0i:svd.v20i,v1r:svd.v21r,v1i:svd.v21i});
         }
       }
-      bloch[q] = [2*x,2*y,z];
-      advance(++done/(steps.length+wires.length));
-      rows[q] = {data,step,previous};
-      previous = q;
+      if (!terms.length) terms.push({wr:1,wi:0,tail:0,u0r:1,u0i:0,u1r:0,u1i:0,v0r:1,v0i:0,v1r:0,v1i:0});
+      const R = terms.length;
+      const weights = new Float64Array(2*R);
+      const psi = Array.from({length:m}, () => new Float64Array(4*R));
+      for (let r = 0; r < R; r++) {
+        const t = terms[r];
+        weights[2*r] = t.wr;
+        weights[2*r+1] = t.wi;
+        psi[0][4*r] = t.u0r; psi[0][4*r+1] = t.u0i; psi[0][4*r+2] = t.u1r; psi[0][4*r+3] = t.u1i;
+        psi[1][4*r] = t.v0r; psi[1][4*r+1] = t.v0i; psi[1][4*r+2] = t.v1r; psi[1][4*r+3] = t.v1i;
+        for (let k = 2; k < m; k++) {
+          const bit = (t.tail >> (m-1-k)) & 1;
+          psi[k][4*r + 2*bit] = 1;
+        }
+      }
+      const right = buildRight(psi,advance);
+      return {psi,weights,right,truncated:false};
     }
-  }
 
-  // A gate sweep couples one wire at a time to a new wire. The carried
-  // qubit may be either operand. Single-wire rotations before, between
-  // and after interactions can be absorbed into the incident matrices.
-  // A returning sweep acts on the same qubits in reverse order.
-  function operatorSweep({wires,steps},rows,bloch) {
-    const n = wires.length;
-    const pairs = steps.filter(s => s.qs.length === 2);
-    if (n < 2 || (pairs.length !== n-1 && pairs.length !== 2*(n-1))) return false;
-    const back = pairs.length > n-1;
-    const is = (s,a,b) => s.qs.includes(a) && s.qs.includes(b);
-    const star = n > 2 && is(pairs[1],wires[0],wires[2]);
-    if (back && star) return false;
-    for (let i = 0; i < n-1; i++) {
-      const a = wires[star ? 0 : i], b = wires[i+1];
-      if (!is(pairs[i],a,b) || (back && !is(pairs[pairs.length-1-i],a,b))) return false;
-    }
-    // Complex matrices use adjacent real and imaginary values.
-    function matrix(d) { return new Float64Array(2*d*d); }
-    function identity(d) {
-      const m = matrix(d);
-      for (let i = 0; i < d; i++) m[2*(i*d+i)] = 1;
-      return m;
-    }
-    function multiply(a,b,d) {
-      const out = matrix(d);
-      for (let r = 0; r < d; r++) for (let c = 0; c < d; c++) {
-        const j = 2*(r*d+c);
-        for (let k = 0; k < d; k++) {
-          const u = 2*(r*d+k), v = 2*(k*d+c);
-          out[j] += a[u]*b[v]-a[u+1]*b[v+1];
-          out[j+1] += a[u]*b[v+1]+a[u+1]*b[v];
+    const cap = components;
+    const wireIdx = new Map(wires.map((q,i) => [q,i]));
+    let spinors = new Float64Array(m*cap*4), nextSpinors = new Float64Array(m*cap*4);
+    const w = new Float64Array(2*cap);
+    let R = 1, truncated = false;
+    w[0] = 1;
+    for (let i = 0; i < m; i++) spinors[i*cap*4] = 1;
+    const phi = new Float64Array(8), mapped = new Float64Array(8);
+    const splits = new Array(cap);
+
+    for (const {qs:[a,b],matrix:g} of steps) {
+      if (b === undefined) {
+        const ia = wireIdx.get(a), base = ia*cap*4;
+        let maxW = 0;
+        for (let r = 0; r < R; r++) {
+          const o = base+4*r;
+          const a0r = spinors[o], a0i = spinors[o+1], a1r = spinors[o+2], a1i = spinors[o+3];
+          const n0r = g[0]*a0r-g[4]*a0i+g[1]*a1r-g[5]*a1i;
+          const n0i = g[0]*a0i+g[4]*a0r+g[1]*a1i+g[5]*a1r;
+          const n1r = g[2]*a0r-g[6]*a0i+g[3]*a1r-g[7]*a1i;
+          const n1i = g[2]*a0i+g[6]*a0r+g[3]*a1i+g[7]*a1r;
+          const len = Math.hypot(n0r,n0i,n1r,n1i);
+          if (!Number.isFinite(len)) throw Error("Invalid learned operator output.");
+          if (len > 0) {
+            spinors[o] = n0r/len; spinors[o+1] = n0i/len;
+            spinors[o+2] = n1r/len; spinors[o+3] = n1i/len;
+            w[2*r] *= len; w[2*r+1] *= len;
+          } else {
+            w[2*r] = 0; w[2*r+1] = 0;
+          }
+          maxW = Math.max(maxW,Math.hypot(w[2*r],w[2*r+1]));
         }
-      }
-      return out;
-    }
-    function dagger(m,d) {
-      const out = matrix(d);
-      for (let a = 0; a < d; a++) for (let b = 0; b < d; b++) {
-        out[2*(a*d+b)] = m[2*(b*d+a)];
-        out[2*(a*d+b)+1] = -m[2*(b*d+a)+1];
-      }
-      return out;
-    }
-    function lift(a,b) {
-      const out = matrix(4);
-      for (let i = 0; i < 16; i++) {
-        const r = 2*((i>>3)*2+(i>>1&1)), s = 2*((i>>2&1)*2+(i&1));
-        out[2*i] = a[r]*b[s]-a[r+1]*b[s+1];
-        out[2*i+1] = a[r]*b[s+1]+a[r+1]*b[s];
-      }
-      return out;
-    }
-    function gate(g,swap = false) {
-      const out = new Float64Array(g.length);
-      for (let i = 0; i < g.length/2; i++) {
-        const j = swap ? (i&5)*2+(i&10)/2 : i;
-        out[2*i] = g[j];
-        out[2*i+1] = g[g.length/2+j];
-      }
-      return out;
-    }
-    const id = identity(2), pending = new Map(wires.map(q => [q,id]));
-    const order = new Map(wires.map((q,i) => [q,i]));
-    const gates = [];
-    for (const {qs:[u,v],matrix:g} of steps) {
-      if (v === undefined) {
-        pending.set(u,multiply(gate(g),pending.get(u),2));
+        if (!(maxW > 0) || !Number.isFinite(maxW)) throw Error("Invalid learned operator output.");
+        if (maxW < 1e-3 || maxW > 1e3) {
+          for (let j = 0; j < 2*R; j++) w[j] /= maxW;
+        }
         continue;
       }
-      const swap = order.get(u)>order.get(v), a = swap ? v : u, b = swap ? u : v;
-      gates.push(multiply(gate(g,swap),lift(pending.get(a),pending.get(b)),4));
-      pending.set(u,id);
-      pending.set(v,id);
-    }
-    // A local pair of linear maps gives both next amplitudes. For a
-    // returning sweep, carry the complete two-by-two operator on the
-    // shared wire. This retains the interference between both passes.
-    const d = back || star ? 4 : 2;
-    const maps = wires.map(() => [matrix(d),matrix(d)]);
-    function copy(out,j,g,k) {
-      out[2*j] = g[2*k];
-      out[2*j+1] = g[2*k+1];
-    }
-    if (back) {
-      for (let q = 0; q < n; q++) {
-        const rotation = pending.get(wires[q]);
-        const up = !q ? null : multiply(lift(id,rotation),gates[gates.length-q],4);
-        const end = q === n-1;
-        for (let a = 0; a < (end ? 1 : 4); a++) {
-          const inside = end ? id : matrix(2);
-          if (!end) inside[2*a] = 1;
-          if (!q) {
-            const top = multiply(rotation,inside,2);
-            for (let bit = 0; bit < 2; bit++) copy(maps[q][bit],a*d,top,bit*2);
+
+      const ia = wireIdx.get(a), ib = wireIdx.get(b);
+      const baseA = ia*cap*4, baseB = ib*cap*4;
+      let anySplit = false;
+      for (let r = 0; r < R; r++) {
+        const wr = w[2*r], wi = w[2*r+1];
+        if (wr === 0 && wi === 0) { splits[r] = null; continue; }
+        const oa = baseA+4*r, ob = baseB+4*r;
+        const a0r = spinors[oa], a0i = spinors[oa+1], a1r = spinors[oa+2], a1i = spinors[oa+3];
+        const b0r = spinors[ob], b0i = spinors[ob+1], b1r = spinors[ob+2], b1i = spinors[ob+3];
+        phi[0] = a0r*b0r-a0i*b0i; phi[1] = a0r*b0i+a0i*b0r;
+        phi[2] = a0r*b1r-a0i*b1i; phi[3] = a0r*b1i+a0i*b1r;
+        phi[4] = a1r*b0r-a1i*b0i; phi[5] = a1r*b0i+a1i*b0r;
+        phi[6] = a1r*b1r-a1i*b1i; phi[7] = a1r*b1i+a1i*b1r;
+        for (let row = 0; row < 4; row++) {
+          let xr = 0, xi = 0;
+          for (let col = 0; col < 4; col++) {
+            const gr = g[4*row+col], gi = g[16+4*row+col];
+            xr += gr*phi[2*col]-gi*phi[2*col+1];
+            xi += gr*phi[2*col+1]+gi*phi[2*col];
+          }
+          mapped[2*row] = xr; mapped[2*row+1] = xi;
+        }
+        const svd = svd2x2(
+          mapped[0],mapped[1],mapped[2],mapped[3],
+          mapped[4],mapped[5],mapped[6],mapped[7],
+        );
+        if (!Number.isFinite(svd.s1)) throw Error("Invalid learned operator output.");
+        splits[r] = svd;
+        if (Math.hypot(svd.zr,svd.zi) > 1e-12*svd.s1) anySplit = true;
+      }
+
+      if (!anySplit) {
+        let maxW = 0;
+        for (let r = 0; r < R; r++) {
+          const svd = splits[r];
+          if (!svd || !(svd.s1 > 0)) { w[2*r] = 0; w[2*r+1] = 0; continue; }
+          const oa = baseA+4*r, ob = baseB+4*r;
+          spinors[oa] = svd.u10r; spinors[oa+1] = svd.u10i;
+          spinors[oa+2] = svd.u11r; spinors[oa+3] = svd.u11i;
+          spinors[ob] = svd.v10r; spinors[ob+1] = svd.v10i;
+          spinors[ob+2] = svd.v11r; spinors[ob+3] = svd.v11i;
+          w[2*r] *= svd.s1; w[2*r+1] *= svd.s1;
+          maxW = Math.max(maxW,Math.hypot(w[2*r],w[2*r+1]));
+        }
+        if (!(maxW > 0) || !Number.isFinite(maxW)) throw Error("Invalid learned operator output.");
+        if (maxW < 1e-3 || maxW > 1e3) {
+          for (let j = 0; j < 2*R; j++) w[j] /= maxW;
+        }
+        continue;
+      }
+
+      const candidates = [];
+      for (let r = 0; r < R; r++) {
+        const svd = splits[r];
+        if (!svd) continue;
+        const wr = w[2*r], wi = w[2*r+1];
+        if (svd.s1 > 0) {
+          const cwr = wr*svd.s1, cwi = wi*svd.s1;
+          candidates.push({
+            parent:r, wr:cwr, wi:cwi, mag2:cwr*cwr+cwi*cwi,
+            u0r:svd.u10r,u0i:svd.u10i,u1r:svd.u11r,u1i:svd.u11i,
+            v0r:svd.v10r,v0i:svd.v10i,v1r:svd.v11r,v1i:svd.v11i,
+          });
+        }
+        const zMag = Math.hypot(svd.zr,svd.zi);
+        if (zMag > 1e-12*svd.s1) {
+          const cwr = wr*svd.zr - wi*svd.zi, cwi = wr*svd.zi + wi*svd.zr;
+          candidates.push({
+            parent:r, wr:cwr, wi:cwi, mag2:cwr*cwr+cwi*cwi,
+            u0r:svd.u20r,u0i:svd.u20i,u1r:svd.u21r,u1i:svd.u21i,
+            v0r:svd.v20r,v0i:svd.v20i,v1r:svd.v21r,v1i:svd.v21i,
+          });
+        }
+      }
+
+      // Coherently recombine collinear product branches using a phase-invariant
+      // wire-population fingerprint to reject non-collinear pairs in O(1).
+      const fp = new Float64Array(R);
+      for (let i = 0; i < m; i++) {
+        if (i === ia || i === ib) continue;
+        const wIdx = i+1, rowOff = i*cap*4;
+        for (let r = 0; r < R; r++) {
+          const o = rowOff+4*r;
+          fp[r] += wIdx*(spinors[o]*spinors[o]+spinors[o+1]*spinors[o+1]);
+        }
+      }
+      for (let j = 0; j < candidates.length; j++) {
+        const cj = candidates[j];
+        if (!(cj.mag2 > 0)) continue;
+        for (let k = j+1; k < candidates.length; k++) {
+          const ck = candidates[k];
+          if (!(ck.mag2 > 0) || cj.parent === ck.parent) continue;
+          if (Math.abs(fp[cj.parent]-fp[ck.parent]) > 1e-5) continue;
+          const ur = cj.u0r*ck.u0r+cj.u0i*ck.u0i+cj.u1r*ck.u1r+cj.u1i*ck.u1i;
+          const ui = cj.u0r*ck.u0i-cj.u0i*ck.u0r+cj.u1r*ck.u1i-cj.u1i*ck.u1r;
+          if (ur*ur+ui*ui < 1-1e-10) continue;
+          const vr = cj.v0r*ck.v0r+cj.v0i*ck.v0i+cj.v1r*ck.v1r+cj.v1i*ck.v1i;
+          const vi = cj.v0r*ck.v0i-cj.v0i*ck.v0r+cj.v1r*ck.v1i-cj.v1i*ck.v1r;
+          let ovr = ur*vr-ui*vi, ovi = ur*vi+ui*vr;
+          if (ovr*ovr+ovi*ovi < 1-1e-10) continue;
+          let collinear = true;
+          for (let i = 0; i < m; i++) {
+            if (i === ia || i === ib) continue;
+            const oj = (i*cap+cj.parent)*4, ok = (i*cap+ck.parent)*4;
+            const sr = spinors[oj]*spinors[ok]+spinors[oj+1]*spinors[ok+1]+spinors[oj+2]*spinors[ok+2]+spinors[oj+3]*spinors[ok+3];
+            const si = spinors[oj]*spinors[ok+1]-spinors[oj+1]*spinors[ok]+spinors[oj+2]*spinors[ok+3]-spinors[oj+3]*spinors[ok+2];
+            const nr = ovr*sr-ovi*si, ni = ovr*si+ovi*sr;
+            ovr = nr; ovi = ni;
+            if (ovr*ovr+ovi*ovi < 1-1e-10) { collinear = false; break; }
+          }
+          if (collinear) {
+            cj.wr += ovr*ck.wr - ovi*ck.wi;
+            cj.wi += ovr*ck.wi + ovi*ck.wr;
+            cj.mag2 = cj.wr*cj.wr + cj.wi*cj.wi;
+            ck.mag2 = 0;
+          }
+        }
+      }
+
+      const alive = candidates.filter(c => c.mag2 > 0);
+      if (!alive.length) throw Error("Invalid learned operator output.");
+      if (alive.length > cap) {
+        truncated = true;
+        alive.sort((x,y) => y.mag2 - x.mag2);
+        alive.length = cap;
+      }
+      R = alive.length;
+      let maxW = 0;
+      for (let r = 0; r < R; r++) {
+        const c = alive[r];
+        w[2*r] = c.wr; w[2*r+1] = c.wi;
+        maxW = Math.max(maxW,Math.sqrt(c.mag2));
+        for (let i = 0; i < m; i++) {
+          const dst = (i*cap+r)*4;
+          if (i === ia) {
+            nextSpinors[dst] = c.u0r; nextSpinors[dst+1] = c.u0i;
+            nextSpinors[dst+2] = c.u1r; nextSpinors[dst+3] = c.u1i;
+          } else if (i === ib) {
+            nextSpinors[dst] = c.v0r; nextSpinors[dst+1] = c.v0i;
+            nextSpinors[dst+2] = c.v1r; nextSpinors[dst+3] = c.v1i;
           } else {
-            const crossing = multiply(multiply(up,lift(id,inside),4),gates[q-1],4);
-            for (let bit = 0; bit < 2; bit++) for (let j = 0; j < 4; j++)
-              copy(maps[q][bit],a*d+j,crossing,8*(j>>1)+2*(j&1)+4*bit);
+            const src = (i*cap+c.parent)*4;
+            nextSpinors[dst] = spinors[src]; nextSpinors[dst+1] = spinors[src+1];
+            nextSpinors[dst+2] = spinors[src+2]; nextSpinors[dst+3] = spinors[src+3];
           }
         }
       }
-    } else if (star) {
-      // Keep the final measurement of the control as a second index
-      // while reading its targets in declared order.
-      for (let bit = 0; bit < 2; bit++) maps[0][bit][2*d*bit] = 1;
-      for (let q = 1; q < n; q++) {
-        const end = q === n-1;
-        const g = multiply(lift(end ? pending.get(wires[0]) : id,pending.get(wires[q])),gates[q-1],4);
-        for (let bit = 0; bit < 2; bit++) for (let c = 0; c < 2; c++) {
-          for (let r = 0; r < 2; r++) for (let final = 0; final < 2; final++) {
-            if (end && final !== r) continue;
-            copy(maps[q][bit],(end ? 0 : 2*r+final)*d+2*c+final,g,8*r+4*bit+2*c);
-          }
-        }
+      if (!(maxW > 0) || !Number.isFinite(maxW)) throw Error("Invalid learned operator output.");
+      for (let j = 0; j < 2*R; j++) w[j] /= maxW;
+      const tmp = spinors; spinors = nextSpinors; nextSpinors = tmp;
+    }
+
+    const psi = Array.from({length:m}, (_,i) => {
+      const row = new Float64Array(4*R);
+      for (let r = 0; r < R; r++) {
+        const src = (i*cap+r)*4;
+        row[4*r] = spinors[src]; row[4*r+1] = spinors[src+1];
+        row[4*r+2] = spinors[src+2]; row[4*r+3] = spinors[src+3];
       }
-    } else {
-      for (let q = 0; q < n-1; q++) {
-        const g = multiply(lift(pending.get(wires[q]),id),gates[q],4);
-        for (let bit = 0; bit < 2; bit++) for (let c = 0; c < 2; c++) for (let r = 0; r < 2; r++)
-          copy(maps[q][bit],r*d+c,g,8*bit+4*r+2*c);
+      return row;
+    });
+    const weights = w.slice(0,2*R);
+    const right = buildRight(psi,advance);
+    let totalMass = 0, t = 0;
+    const v0 = psi[0], g0 = right[0];
+    for (let a = 0; a < 2*R; a += 2) {
+      for (let b = a; b < 2*R; b += 2, t += 2) {
+        const pair = a === b ? 1 : 2;
+        const wr = pair*(weights[a]*weights[b]+weights[a+1]*weights[b+1]);
+        const wi = pair*(weights[a]*weights[b+1]-weights[a+1]*weights[b]);
+        const gr = wr*g0[t]-wi*g0[t+1], gi = wr*g0[t+1]+wi*g0[t];
+        const pa = 2*a, pb = 2*b;
+        const sr = v0[pa]*v0[pb]+v0[pa+1]*v0[pb+1]+v0[pa+2]*v0[pb+2]+v0[pa+3]*v0[pb+3];
+        const si = v0[pa]*v0[pb+1]-v0[pa+1]*v0[pb]+v0[pa+2]*v0[pb+3]-v0[pa+3]*v0[pb+2];
+        totalMass += gr*sr - gi*si;
       }
-      for (let bit = 0; bit < 2; bit++) for (let c = 0; c < 2; c++)
-        copy(maps[n-1][bit],c,pending.get(wires[n-1]),2*bit+c);
     }
-    // Sum the squared norms of the continuations, retaining every
-    // complex cross term. No basis strings are enumerated.
-    function trace(a) {
-      let sum = 0;
-      for (let i = 0; i < d; i++) sum += a[2*i*(d+1)];
-      return sum;
-    }
-    function add(a,b) {
-      for (let i = 0; i < a.length; i++) a[i] += b[i];
-      return a;
-    }
-    let effect = matrix(d);
-    effect[0] = 1;
-    for (let q = n-1; q >= 0; q--) {
-      rows[wires[q]] = {maps:maps[q],effect,d,previous:wires[q-1]};
-      const pair = maps[q].map(m => multiply(multiply(dagger(m,d),effect,d),m,d));
-      effect = add(...pair);
-    }
-    let density = matrix(d);
-    density[0] = 1;
-    for (const q of wires) {
-      const {maps,effect} = rows[q];
-      const left = maps.map(m => multiply(m,density,d)), right = maps.map(m => dagger(m,d));
-      const [zero,one] = left.map((m,j) => multiply(m,right[j],d));
-      const cross = multiply(multiply(left[1],right[0],d),effect,d);
-      const p = trace(multiply(zero,effect,d)), r = trace(multiply(one,effect,d));
-      let im = 0;
-      for (let i = 0; i < d; i++) im += cross[2*i*(d+1)+1];
-      bloch[q] = [2*trace(cross)/(p+r),2*im/(p+r),(p-r)/(p+r)];
-      density = add(zero,one);
-    }
-    return true;
+    if (!(totalMass > 0) || !Number.isFinite(totalMass)) throw Error("Non-finite neural projection.");
+    const scaleNorm = 1/Math.sqrt(totalMass);
+    for (let j = 0; j < weights.length; j++) weights[j] *= scaleNorm;
+    return {psi,weights,right,truncated};
   }
 
   function forward(n,ops,mode,progress = () => {},prepare = () => {}) {
@@ -1005,36 +1302,35 @@ function createModel(pack) {
     prepare(0);
     const decoder = Array(n), bloch = Array(n);
     const wire = Array.from({length:n},(_,q) => q);
-    let done = 0, projected = 0, amplitudes = 0;
+    const truncatedWire = new Uint8Array(n);
+    let done = 0;
     for (const part of registers(n,ops,batch,mode)) {
       const {wires} = part;
-      if (!operatorSweep(part,decoder,bloch)) {
-        // Compare the cost of retaining the full learned amplitude layer
-        // with the work of the neural scan and decoder. Never allocate or
-        // trim a partial layer. The projection itself uses all its outputs.
-        const work = wires.length*dim*(mixers*(4*dim+2*width)+readoutBlocks*(8*dim+2*width));
-        if (2**wires.length <= work) {
-          learnedAmplitudes(part,decoder,bloch,f => prepare(done+wires.length*f));
-          amplitudes += wires.length;
-        } else {
-          const local = new Float64Array(wires.length*dim);
-          wires.forEach((q,i) => local.set(h.subarray(q*dim,(q+1)*dim),i*dim));
-          projected += wires.length;
-          const state = projectReadout(local,value => prepare(done+value));
-          const estimates = projectedBloch(state,() => {});
-          wires.forEach((q,i) => {
-            decoder[q] = {psi:state.psi[i],weights:state.weights,effect:state.right[i],previous:wires[i-1]};
-            bloch[q] = estimates[i];
-          });
-        }
-      }
+      const state = projectSpinors(part,value => prepare(done+value));
+      const estimates = projectedBloch(state,() => {});
+      wires.forEach((q,i) => {
+        decoder[q] = {psi:state.psi[i],weights:state.weights,effect:state.right[i],previous:wires[i-1]};
+        bloch[q] = estimates[i];
+        if (state.truncated) truncatedWire[q] = 1;
+      });
       done += wires.length;
       prepare(done);
+    }
+    const b4 = bloch.map((r,q) => [...r, n === 1 ? 1 : r[2]*bloch[(q+1)%n][2]]);
+    const obs = observables(h,b4);
+    for (let q = 0; q < n; q++) {
+      if (!truncatedWire[q]) continue;
+      const r = bloch[q], corr = obs[q];
+      const residual = Math.max(0,1-r[0]*r[0]-r[1]*r[1]-r[2]*r[2]);
+      for (let j = 0; j < 3; j++) r[j] += residual*corr[j];
+      const len = Math.hypot(r[0],r[1],r[2]);
+      if (len > 1) { r[0] /= len; r[1] /= len; r[2] /= len; }
+      for (let j = 0; j < 8; j++) h[q*dim+j] += corr[j];
     }
     const prefix = preparePrefix(h);
     prepareReadout(h).forEach((neural,q) => { decoder[q].neural = neural; });
     prepare(2*n);
-    return {bloch,wire,decoder,prefix,projected,amplitudes};
+    return {bloch,wire,decoder,prefix,projected:n,amplitudes:0};
   }
 
   // Independent ideal operators only for the import diagnostic.

@@ -6,8 +6,16 @@ typedef unsigned int U;
 typedef float F;
 typedef v128_t V;
 
-__attribute__((import_module("math"), import_name("exp"))) extern double exponential64(double x);
-static F exponential(F x) { return (F)exponential64(x); }
+static inline F exponential(F x) {
+    if (x <= -88.f) return 0.f;
+    if (x >= 88.f) x = 88.f;
+    int k = (int)(x * 1.4426950408889634f + (x >= 0.f ? 0.5f : -0.5f));
+    F fk = (F)k;
+    F r = (x - fk * 0.693145751953125f) - fk * 1.428606765330187e-6f;
+    F p = 1.f + r * (1.f + r * (0.5f + r * (0.1666666716f + r * (0.0416666679f + r * (0.0083333338f + r * 0.0013888889f)))));
+    union { int i; F f; } scale = { (k + 127) << 23 };
+    return p * scale.f;
+}
 
 static F gelu(F x) {
     F z = __builtin_fabsf(x) * 0.7071067811865475f, t = 1.f/(1.f+0.3275911f*z);

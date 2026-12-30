@@ -351,15 +351,12 @@ function drawResult() {
   if (["count","classical"].includes($("metric").value)) {
     $("metric").value = result.measurements ? "classical" : "count";
   }
-  const {projected,amplitudes} = result;
-  $("engine").textContent = projected ? "Neural · direct projection" :
-    amplitudes ? "Neural · gate amplitudes" : "Neural · gate sweep";
+  const {projected} = result;
+  $("engine").textContent = "Neural · direct projection";
   $("engine").title = [
-    projected && number(projected)+" wires use the checkpoint’s direct projection. Its circuit accuracy can be low.",
-    amplitudes && number(amplitudes)+" wires use complete amplitudes from learned gate matrices.",
-    program.n-projected-amplitudes && number(program.n-projected-amplitudes)+" wires use an ordered sweep of learned gates.",
+    number(projected)+" wires use direct neural spinor projection.",
     "Every bit uses the full neural prefix decoder.",
-  ].filter(Boolean).join(" ");
+  ].join(" ");
   showShots(result);
   drawChart(result);
   drawSphere(result);

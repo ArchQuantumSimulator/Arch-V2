@@ -140,6 +140,7 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
   }
   // Keep small batches local when worker initialization dominates.
   const parallel = schedule && !enumerate && shots > 1 && n*shots >= 8192;
+  const batchedLocal = !parallel && !enumerate && shots > 1 && n*shots >= 512;
   function* traverse() {
     const stack = [{i:0, count:shots, logP:0}];
     while (stack.length) {
@@ -151,7 +152,7 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
       }
       // Send only independent tails that cost more than rebuilding their
       // prefix. Everything else continues on the shared traversal.
-      if (parallel && count === 1 && i*2 < n) {
+      if ((parallel || batchedLocal) && count === 1 && i*2 < n) {
         yield {start:bits.slice(0,i).join(""),seed,logP};
         seed = (seed+Math.imul(n-i,0x6D2B79F5)) >>> 0;
         continue;
@@ -174,6 +175,24 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
       record(bits,1,logP);
       report(done);
     }).then(finish);
+  }
+  if (batchedLocal) {
+    const complete = continueShots({decoder,prefix,wire});
+    for (;;) {
+      const jobs = [];
+      for (let k = 0; k < 16; k++) {
+        const item = iterator.next();
+        if (item.done) break;
+        jobs.push(item.value);
+      }
+      if (!jobs.length) break;
+      for (const {bits,logP,decisions} of complete(jobs)) {
+        done += decisions;
+        record(bits,1,logP);
+        report(done);
+      }
+    }
+    return finish();
   }
   iterator.next();
   return finish();
@@ -250,104 +269,75 @@ function projectionKernel(decoder) {
 function measurementCursor({decoder,prefix},batched = false,masses) {
   const step = !batched && prefix && prefixDecoder(prefix);
   if (!batched && prefix) masses = projectionKernel(decoder);
-  const offsets = new Float64Array(decoder.length), paths = new Array(decoder.length);
-  const tmp = new Float64Array(8);
-  function apply(out,m,x,d) {
-    for (let i = 0; i < d; i++) {
-      let re = 0, im = 0;
-      for (let j = 0; j < d; j++) {
-        const k = 2*(i*d+j);
-        re += m[k]*x[2*j]-m[k+1]*x[2*j+1];
-        im += m[k]*x[2*j+1]+m[k+1]*x[2*j];
-      }
-      out[2*i] = re;
-      out[2*i+1] = im;
-    }
+  const paths = new Array(decoder.length);
+  let maxLen = 0;
+  for (let i = 0; i < decoder.length; i++) {
+    if (decoder[i].psi && decoder[i].psi.length > maxLen) maxLen = decoder[i].psi.length;
   }
-  function mass(m,effect,x,out,d) {
-    apply(out,m,x,d);
-    apply(tmp,effect,out,d);
-    let sum = 0, norm = 0;
-    for (let j = 0; j < 2*d; j++) {
-      sum += out[j]*tmp[j];
-      norm += out[j]*out[j];
-    }
-    if (norm) {
-      const scale = 1/Math.sqrt(norm);
-      for (let j = 0; j < 2*d; j++) out[j] *= scale;
-    }
-    return Math.max(0,sum);
-  }
-  const start = new Float64Array([1,0,0,0,0,0,0,0]);
-  let v;
+  const scratch = new Float64Array(maxLen);
   return function next(i,bits,previous) {
     const row = decoder[i], prev = row.previous;
     if (row.base) return row.base;
-    let zero = 0, one = 0;
-    if (row.data) {
-      const {data,step} = row;
-      const at = offsets[i] = prev === undefined ? 0 : offsets[prev]+2*step*(+bits[prev]);
-      for (let j = at; j < at+step; j++) {
-        zero += data[j]*data[j];
-        one += data[j+step]*data[j+step];
+    const {weights,psi,effect:g} = row;
+    const len = psi.length, v = scratch.subarray(0,len);
+    if (prev !== undefined) {
+      const parent = paths[prev], before = decoder[prev].psi;
+      const child = paths[i] ??= new Float64Array(weights.length);
+      let largest = 0;
+      for (let a = 0, b = 2*(+bits[prev]); a < parent.length; a += 2, b += 4) {
+        const re = parent[a]*before[b]-parent[a+1]*before[b+1];
+        const im = parent[a]*before[b+1]+parent[a+1]*before[b];
+        child[a] = re;
+        child[a+1] = im;
+        const mag2 = re*re+im*im;
+        if (mag2 > largest) largest = mag2;
       }
-    } else if (row.maps) {
-      const {maps,effect,d} = row;
-      const input = prev === undefined ? start : paths[prev][+bits[prev]];
-      const children = paths[i] ??= [new Float64Array(2*d),new Float64Array(2*d)];
-      zero = mass(maps[0],effect,input,children[0],d);
-      one = mass(maps[1],effect,input,children[1],d);
-    } else {
-      const {weights,psi,effect:g} = row;
-      v ??= new Float64Array(2*weights.length);
-      if (prev !== undefined) {
-        const parent = paths[prev], before = decoder[prev].psi;
-        const child = paths[i] ??= new Float64Array(weights.length);
-        let largest = 0;
-        for (let a = 0, b = 2*(+bits[prev]); a < parent.length; a += 2, b += 4) {
-          const re = parent[a]*before[b]-parent[a+1]*before[b+1];
-          const im = parent[a]*before[b+1]+parent[a+1]*before[b];
-          child[a] = re;
-          child[a+1] = im;
-          largest = Math.max(largest,re*re+im*im);
-        }
-        const scale = Math.max(1e-12,Math.sqrt(largest));
-        for (let a = 0; a < child.length; a++) child[a] /= scale;
-      } else paths[i] = weights;
-      const L = paths[i];
-      for (let a = 0, b = 0; a < L.length; a += 2, b += 4) {
-        const re = L[a], im = L[a+1];
-        v[b] = re*psi[b]-im*psi[b+1];
-        v[b+1] = re*psi[b+1]+im*psi[b];
-        v[b+2] = re*psi[b+2]-im*psi[b+3];
-        v[b+3] = re*psi[b+3]+im*psi[b+2];
-      }
-      if (masses) {
-        const norm = masses(i,v);
-        zero = norm[0];
-        one = norm[1];
-      } else {
-        // Evaluate both quadratic forms. Each Hermitian conjugate pair
-        // contributes twice its real part.
-        let t = 0;
-        for (let a = 0; a < v.length; a += 4) {
-          const ar = v[a], ai = v[a+1], br = v[a+2], bi = v[a+3];
-          zero += g[t]*(ar*ar+ai*ai);
-          one += g[t]*(br*br+bi*bi);
-          t += 2;
-          let z = 0, o = 0;
-          for (let b = a+4; b < v.length; b += 4) {
-            const r = g[t++], s = g[t++];
-            z += r*(ar*v[b]+ai*v[b+1])-s*(ar*v[b+1]-ai*v[b]);
-            o += r*(br*v[b+2]+bi*v[b+3])-s*(br*v[b+3]-bi*v[b+2]);
-          }
-          zero += 2*z;
-          one += 2*o;
-        }
-      }
-      zero = Math.max(1e-12,zero);
-      one = Math.max(1e-12,one);
+      const scale = largest > 0 ? Math.sqrt(largest) : 1;
+      for (let a = 0; a < child.length; a++) child[a] /= scale;
+    } else paths[i] = weights;
+    const L = paths[i];
+    for (let a = 0, b = 0; a < L.length; a += 2, b += 4) {
+      const re = L[a], im = L[a+1];
+      v[b] = re*psi[b]-im*psi[b+1];
+      v[b+1] = re*psi[b+1]+im*psi[b];
+      v[b+2] = re*psi[b+2]-im*psi[b+3];
+      v[b+3] = re*psi[b+3]+im*psi[b+2];
     }
+    let zero = 0, one = 0, diagZero = 0, diagOne = 0;
+    if (masses && len > 16) {
+      for (let a = 0, t = 0; a < len; a += 4) {
+        const diag = g[t];
+        diagZero += diag*(v[a]*v[a]+v[a+1]*v[a+1]);
+        diagOne += diag*(v[a+2]*v[a+2]+v[a+3]*v[a+3]);
+        t += (len-a) >> 1;
+      }
+      const norm = masses(i,v);
+      zero = norm[0];
+      one = norm[1];
+    } else {
+      // Evaluate both quadratic forms. Each Hermitian conjugate pair
+      // contributes twice its real part.
+      let t = 0;
+      for (let a = 0; a < len; a += 4) {
+        const ar = v[a], ai = v[a+1], br = v[a+2], bi = v[a+3];
+        const dz = g[t]*(ar*ar+ai*ai), do1 = g[t]*(br*br+bi*bi);
+        diagZero += dz;
+        diagOne += do1;
+        zero += dz;
+        one += do1;
+        t += 2;
+        let z = 0, o = 0;
+        for (let b = a+4; b < len; b += 4) {
+          const r = g[t++], s = g[t++];
+          z += r*(ar*v[b]+ai*v[b+1])-s*(ar*v[b+1]-ai*v[b]);
+          o += r*(br*v[b+2]+bi*v[b+3])-s*(br*v[b+3]-bi*v[b+2]);
+        }
+        zero += 2*z;
+        one += 2*o;
+      }
+    }
+    zero = zero > 1e-14*diagZero ? zero : 0;
+    one = one > 1e-14*diagOne ? one : 0;
     const sum = zero+one;
     if (!Number.isFinite(sum)) throw Error("Non-finite neural measurement.");
     // A zero-mass prefix can only occur in an indexed or exhaustive check.
