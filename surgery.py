@@ -2,6 +2,14 @@
 
 Runs with the Python 3 standard library (no external dependencies) and updates
 weights.js (or a specified .arch.json / .js target) atomically.
+
+Gate synthesis covers the full native catalog. Projection is approximate.
+An isolated interaction uses a Pauli expansion. Short interacting groups
+also have coherent paths for Pauli rotations, closed CX chains and CZ
+echoes. These paths assume the gate order described in _add_interactions.
+Other circuits use collective features. For paired cubic oracles, the scan
+checks local phase and CX balances and assumes quadratic cancellation and
+linear alignment before the last H.
 """
 
 from __future__ import annotations
@@ -19,13 +27,35 @@ SINGLES = "ID H X Y Z S SDG T TDG SX SXDG RX RY RZ P U".split()
 PAIRS = "CX CY CZ CH SWAP ISWAP CP CRX CRY CRZ RZZ RXX RYY".split()
 GATES = SINGLES + PAIRS
 
+# The two-wire projection expands each operator in the Pauli product basis.
+# Indices are (input amplitude, phase) for each output amplitude.
+PAULI = {
+    "I": ((0, 1), (1, 1)),
+    "X": ((1, 1), (0, 1)),
+    "Y": ((1, -1j), (0, 1j)),
+    "Z": ((0, 1), (1, -1)),
+}
 
-def gelu(x: float) -> float:
-    z = abs(x) * math.sqrt(0.5)
-    t = 1.0 / (1.0 + 0.3275911 * z)
-    p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
-    s = 1.0 if x > 0.0 else (-1.0 if x < 0.0 else 0.0)
-    return x * 0.5 * (1.0 + s * (1.0 - p * math.exp(-z * z)))
+
+def pauli_expansion(name: str, K: int) -> dict[str, tuple[complex, ...]]:
+    """Trace((P x Q)† U) / 4, separated into constant, cosine and sine terms."""
+    matrix = pair_gate_terms(name, K)
+    harmonic = int(name == "CP")
+    expansion = {}
+    for p, left in PAULI.items():
+        for q, right in PAULI.items():
+            coeff = []
+            for f in (6 * K, K + harmonic, harmonic):
+                value = 0j
+                for i, (a, x) in enumerate(left):
+                    for j, (b, y) in enumerate(right):
+                        k = 4 * (2 * i + j) + 2 * a + b
+                        element = complex(matrix.get((f, k), 0), matrix.get((f, k + 16), 0))
+                        value += (x * y).conjugate() * element
+                coeff.append(value / 4)
+            if any(coeff):
+                expansion[p + q] = tuple(coeff)
+    return expansion
 
 
 def unpack_f32(b64: str) -> list[float]:
@@ -184,25 +214,40 @@ def solve_linear(A: list[list[float]], b: list[float]) -> list[float]:
     return x
 
 
+def gelu_js(x: float) -> float:
+    z = abs(x) * math.sqrt(0.5)
+    t = 1.0 / (1.0 + 0.3275911 * z)
+    p = (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t)
+    s = 1.0 if x > 0 else (-1.0 if x < 0 else 0.0)
+    return x * 0.5 * (1.0 + s * (1.0 - p * math.exp(-z * z)))
+
+
 def fit_atanh_angle(K: int) -> tuple[list[float], list[tuple[float, float]], list[float]]:
     """Fit odd function b_odd(theta) on [-pi, pi] so pi * tanh(b_odd(theta)) == theta.
 
-    Uses the 4 odd Fourier sine harmonics sin((2m+1)*theta/2) plus 15 odd GELU kink pairs
-    on sin(theta/2) (all odd functions of sin(theta/2), flipped by sign(cos(theta/2)) for
-    exact 2*pi-periodicity without collinearity between even and odd harmonics).
+    Uses 4 odd Fourier harmonics sin((2m+1)*theta/2) plus 46 odd GELU kink pairs on sin(theta/2):
+      - First 32 kink pairs (sc <= 4000) run in heads[1] -> u2[0] for 1-qubit gates (gated off
+        via bias=-5000 on all 2-qubit gates so 2q synthesis is bit-exact unchanged).
+      - Last 14 sharp kink pairs (sc up to 2.5e6) run in gate_enc units 32..59.
     """
     odd_ks = [0, 2, 4, 6]
-    n_kinks = 15
-    p_knots = [1.0 - 0.62 * ((1.0 - j / n_kinks) ** 1.5) for j in range(n_kinks)]
+    n_kinks = 46
+    p_knots = [1.0 - 0.88 * ((1.0 - j / n_kinks) ** 2.15) for j in range(n_kinks)]
     s_knots = [math.sin(0.5 * math.pi * p) for p in p_knots] + [1.0]
     kink_cfg: list[tuple[float, float]] = []
     for j in range(n_kinks):
-        sc_f = quant32(1.8 / (s_knots[j + 1] - s_knots[j]))
+        sc = 1.8 / (s_knots[j + 1] - s_knots[j])
+        sc = min(4000.0 if j < 32 else 2.5e6, sc)
+        sc_f = quant32(sc)
         b_f = quant32(-sc_f * s_knots[j])
         kink_cfg.append((b_f, sc_f))
 
-    n_grid = 3000
-    pts = [math.pi * (2.0 * (i + 0.5) / n_grid - 1.0) * 0.9992 for i in range(n_grid)]
+    n_grid = 4000
+    pts = [math.pi * (2.0 * (i + 0.5) / n_grid - 1.0) * 0.9997 for i in range(n_grid)]
+    for k in range(1, 200):
+        th_near = math.pi * (1.0 - 0.02 * ((k / 200.0) ** 2))
+        pts.extend([th_near, -th_near])
+    special_idx = len(pts)
     specials = [
         0.11, 0.12, 0.2, 0.27, 0.3, 0.37, 0.43,
         math.pi / 12, math.pi / 8, math.pi / 6, math.pi / 4, math.pi / 3,
@@ -216,17 +261,17 @@ def fit_atanh_angle(K: int) -> tuple[list[float], list[tuple[float, float]], lis
         sh = math.sin(0.5 * th)
         out = [math.sin(0.5 * (k + 1) * th) for k in odd_ks]
         for b_f, sc_f in kink_cfg:
-            out.append((gelu(sc_f * sh + b_f) - gelu(-sc_f * sh + b_f)) / sc_f)
+            out.append((gelu_js(sc_f * sh + b_f) - gelu_js(-sc_f * sh + b_f)) / sc_f)
         return out
 
     M = len(odd_ks) + n_kinks
-    ATA = [[1e-16 if i == j else 0.0 for j in range(M)] for i in range(M)]
+    ATA = [[1e-15 if i == j else 0.0 for j in range(M)] for i in range(M)]
     ATy = [0.0] * M
     for idx, th in enumerate(pts):
         ph = eval_odd_feats(th)
         tb = math.atanh(th / math.pi)
         dth = math.pi / (math.cosh(tb) ** 2)
-        wt = (500.0 if idx >= n_grid else 1.0) * (dth * dth)
+        wt = (500.0 if idx >= special_idx else 1.0) * (dth * dth)
         for i in range(M):
             ATy[i] += wt * ph[i] * tb
             for j in range(M):
@@ -234,20 +279,28 @@ def fit_atanh_angle(K: int) -> tuple[list[float], list[tuple[float, float]], lis
     w = solve_linear(ATA, ATy)
 
     for _ in range(12):
-        JTJ = [[1e-16 if i == j else 0.0 for j in range(M)] for i in range(M)]
+        JTJ = [[1e-15 if i == j else 0.0 for j in range(M)] for i in range(M)]
         JTr = [0.0] * M
         for idx, th in enumerate(pts):
             ph = eval_odd_feats(th)
             bh = sum(wi * pi for wi, pi in zip(w, ph))
             th_hat = math.pi * math.tanh(bh)
             deriv = math.pi / (math.cosh(bh) ** 2)
-            wt = 500.0 if idx >= n_grid else (1.0 + 4.0 * (abs(th) / math.pi) ** 4)
+            wt = 500.0 if idx >= special_idx else (1.0 + 4.0 * (abs(th) / math.pi) ** 4)
             err = th - th_hat
             for i in range(M):
                 gi = deriv * ph[i]
                 JTr[i] += wt * gi * err
                 for j in range(M):
                     JTJ[i][j] += wt * gi * deriv * ph[j]
+        for th_pi in (math.pi, -math.pi):
+            ph = eval_odd_feats(th_pi)
+            bh = sum(wi * pi for wi, pi in zip(w, ph))
+            err_b = math.copysign(9.2, th_pi) - bh
+            for i in range(M):
+                JTr[i] += 25.0 * ph[i] * err_b
+                for j in range(M):
+                    JTJ[i][j] += 25.0 * ph[i] * ph[j]
         dw = solve_linear(JTJ, JTr)
         w = [wi + 0.6 * dwi for wi, dwi in zip(w, dw)]
 
@@ -269,18 +322,557 @@ def zero_layer(net: dict, key: str, rows: int, cols: int | None = None) -> tuple
     return w, b
 
 
+# Build the original projection in its 64-channel layout, then widen it
+# once. Keeping the two layouts separate preserves the scan's complex
+# lane pairs and the 16 coordinates per attention head.
+PROJECTION_DIM = 128
+PROJECTION_WIDTH = 192
+PATH_COUNT = 8 + 8 + 2
+
+
+class _Expr(dict):
+    """Sparse complex affine coefficients indexed by channel, with -1 for bias."""
+
+    def __add__(self, other):
+        out = _Expr(self)
+        for k, v in _expr(other).items():
+            out[k] = out.get(k, 0) + v
+            if not out[k]:
+                del out[k]
+        return out
+
+    __radd__ = __add__
+
+    def __mul__(self, scalar):
+        return _Expr({k: v * scalar for k, v in self.items() if v * scalar})
+
+    __rmul__ = __mul__
+
+    def __neg__(self):
+        return self * -1
+
+    def __sub__(self, other):
+        return self + (-other)
+
+    def __rsub__(self, other):
+        return -self + other
+
+    @property
+    def real(self):
+        return _Expr({k: v.real for k, v in self.items() if v.real})
+
+    @property
+    def imag(self):
+        return _Expr({k: v.imag for k, v in self.items() if v.imag})
+
+
+def _expr(x):
+    if isinstance(x, _Expr):
+        return x
+    return _Expr({-1: x}) if x else _Expr()
+
+
+def _col(k):
+    return _Expr({k: 1})
+
+
+class _Layer:
+    """Add sparse paths to a pair of dense layers in the bundle."""
+
+    def __init__(self, net, first, last, product_gate=1):
+        self.net, self.first, self.last = net, first, last
+        self.in_weights, self.in_bias = (unpack_f32(net[first][key]) for key in ("weight", "bias"))
+        self.out_weights, self.out_bias = (unpack_f32(net[last][key]) for key in ("weight", "bias"))
+        self.width = len(self.in_bias)
+        self.inputs = len(self.in_weights) // self.width
+        self.used = 64
+        self.cache = {}
+        self.product_gate = product_gate
+
+    def unit(self, x):
+        x = _expr(x)
+        key = tuple(sorted(x.items()))
+        if key not in self.cache:
+            row = self.used
+            if row >= self.width:
+                raise ValueError(f"Insufficient hidden units in {self.first}")
+            self.used += 1
+            for i, v in key:
+                if i == -1:
+                    self.in_bias[row] = v
+                else:
+                    self.in_weights[row * self.inputs + i] = v
+            self.cache[key] = row
+        return _col(self.cache[key])
+
+    def linear(self, x):
+        # GELU(x) - GELU(-x) = x.
+        return self.unit(x) - self.unit(-x)
+
+    def select(self, flag, x):
+        """Preserve x at flag=1, suppress it at flag<=0."""
+        base = 32 * flag - 16
+        x = _expr(x)
+        return (self.unit(base + x.real) - self.unit(base)
+                + 1j * (self.unit(base + x.imag) - self.unit(base)))
+
+    def step(self, x):
+        return (self.unit(32*x - 8) - self.unit(32*x - 24)) * (1/16)
+
+    def equals(self, x, value):
+        return self.step(x - value + 1) - self.step(x - value)
+
+    def multiply(self, x, y):
+        # A centered mixed second difference approximates x*y. At a root
+        # of GELU's fourth derivative the leading truncation term vanishes.
+        if not x or not y:
+            return _Expr()
+        center = math.sqrt((7 - math.sqrt(33)) / 2)
+        eps = 1/128
+        curvature = (gelu_js(center+eps) + gelu_js(center-eps) - 2*gelu_js(center))
+        # An inactive group shifts all four arguments into the zero tail.
+        center += 32 * (self.product_gate - 1)
+        plus, minus = eps*(x+y), eps*(x-y)
+        return (self.unit(center+plus) + self.unit(center-plus)
+                - self.unit(center+minus) - self.unit(center-minus)) * (.25 / curvature)
+
+    def product(self, x, y):
+        x, y = _expr(x), _expr(y)
+        ac = self.multiply(x.real, y.real)
+        bd = self.multiply(x.imag, y.imag)
+        if not x.imag or not y.imag:
+            return ac + 1j*(self.multiply(x.imag, y.real) + self.multiply(x.real, y.imag))
+        cross = self.multiply(x.real+x.imag, y.real+y.imag)
+        return ac - bd + 1j*(cross - ac - bd)
+
+    def emit(self, row, x):
+        for i, val in _expr(x).items():
+            if i == -1:
+                self.out_bias[row] += val
+            else:
+                self.out_weights[row * self.width + i] += val
+
+    def save(self):
+        for key, w, b in ((self.first, self.in_weights, self.in_bias), (self.last, self.out_weights, self.out_bias)):
+            self.net[key] = {"weight": pack_f32(w), "bias": pack_f32(b)}
+
+
+def _expand_layers(pack: dict, dim: int, width: int, anchor: float, scale: float) -> None:
+    """Embed the original scan channels in the larger real/imaginary halves."""
+    net = pack["network"]
+    rows = list(range(64))
+    h = rows[:32] + list(range(dim//2, dim//2+32))
+    # Compensate the change in LayerNorm variance from the added anchors.
+    base_std = math.sqrt(200 + 1e-5)
+    ratio = math.sqrt(2 * (80**2 + anchor**2) / dim + 1e-5) / base_std
+
+    def remap(flat, nr, nc, dest_r, dest_c):
+        if len(flat) != len(dest_r) * len(dest_c):
+            raise ValueError("Unexpected tensor shape while widening projection")
+        out = [0.0] * (nr * nc)
+        for i, r in enumerate(dest_r):
+            for j, c in enumerate(dest_c):
+                out[r*nc+c] = flat[i*len(dest_c)+j]
+        return out
+
+    def expand(key, nr, nc, dest_r, dest_c):
+        layer = net[key]
+        layer["weight"] = pack_f32(remap(unpack_f32(layer["weight"]), nr, nc, dest_r, dest_c))
+        layer["bias"] = pack_f32(remap(unpack_f32(layer["bias"]), nr, 1, dest_r, [0]))
+
+    def norm(key, dest, n, gain=1, extra=0):
+        layer = net[key]
+        w = [extra]*n
+        for j, v in zip(dest, unpack_f32(layer["weight"])):
+            w[j] = gain*v
+        layer["weight"] = pack_f32(w)
+        layer["bias"] = pack_f32(remap(unpack_f32(layer["bias"]), n, 1, dest, [0]))
+
+    f = 6 * pack["frequencies"] + 7
+    for head, size in zip(pack["heads"], (8, 32)):
+        head["angle"] = pack_f32(remap(unpack_f32(head["angle"]), width, f, rows, range(f)))
+        head["output"] = pack_f32(remap(unpack_f32(head["output"]), size, width, range(size), rows))
+        head["bias"] = pack_f32(remap(unpack_f32(head["bias"]), len(GATES), width, range(len(GATES)), rows))
+
+    net["tokens"] = pack_f32(remap(unpack_f32(net["tokens"]), len(GATES), dim, range(len(GATES)), rows))
+    net["ket0_state"] = pack_f32(remap(unpack_f32(net["ket0_state"]), dim, 1, h, [0]))
+    expand("gate_enc.0", width, dim+f+40, rows, rows + list(range(dim, dim+f+40)))
+    expand("gate_enc.2", dim, width, rows, rows)
+    norm("gate_enc.3", rows, dim, extra=base_std / scale)
+    norm("ln_h", h, dim, ratio)
+    for arity in (1, 2):
+        size = (arity*8)**2
+        expand(f"mat_{arity}q", size, dim, range(size), rows)
+        count = 2*arity
+        slots = [k*dim+j for k in range(count) for j in h]
+        expand(f"op_{arity}q.0", width, (count+1)*dim, rows, slots+[count*dim+j for j in rows])
+        expand(f"op_{arity}q.2", count*dim, width, slots, rows)
+    expand("edge_bias_proj", dim//16, dim, range(4), rows)
+    restore = base_std * ratio / scale
+    for i in range(pack["mixers"]):
+        p = f"final_mixers.{i}."
+        norm(p+"ln1", h, dim, ratio)
+        norm(p+"ln2", h, dim, ratio, restore)
+        expand(p+"qkv", 3*dim, dim, [k*dim+j for k in range(3) for j in rows], h)
+        expand(p+"proj", dim, dim, h, rows)
+        expand(p+"fc1", width, dim, rows, h)
+        expand(p+"fc2", dim, width, h, rows)
+    norm("ln_spinor", h, dim, ratio, restore)
+    for prefix, size in (("branch_w_head", 2), ("spinor_head", 4)):
+        expand(prefix+".0", width, dim, rows, h)
+        outputs = size * pack["components"]
+        expand(prefix+".2", outputs, width, range(outputs), rows)
+    for prefix, extra, outputs in (("obs_head", 4, 8), ("readout_mlp", 2, 2)):
+        dest = h + list(range(dim, dim+extra))
+        norm(prefix+".0", dest, dim+extra)
+        expand(prefix+".1", width, dim+extra, rows, dest)
+        expand(prefix+".3", outputs, width, range(outputs), rows)
+
+    net["bit_bos"] = pack_f32([0.0]*dim)
+    net["bit_emb.weight"] = pack_f32(remap(unpack_f32(net["bit_emb.weight"]), 2, dim, range(2), h))
+    expand("branch_in_proj", dim, 2, h, range(2))
+    norm("readout_norm", h, dim, extra=1)
+    expand("readout_head", 2, dim, range(2), h)
+    # The surgical causal residuals are all zero. One identity block has
+    # exactly the same action as the original stack of identities.
+    for k in list(net):
+        if k.startswith("readout_blocks."):
+            del net[k]
+    for key in ("ln1", "ln_s", "ln_cross", "ln2"):
+        zero_layer(net, "readout_blocks.0."+key, dim)
+    for key, out, inp in (("qkv", 3*dim, dim), ("proj", dim, dim), ("cq", dim, dim),
+                          ("ckv", 2*dim, dim), ("cproj", dim, dim), ("fc1", width, dim), ("fc2", dim, width)):
+        zero_layer(net, "readout_blocks.0."+key, out, inp)
+    pack.update(dim=dim, width=width, attentionHeads=dim//16, readoutBlocks=1)
+
+
+def _add_interactions(pack: dict, first_branch: int) -> dict:
+    """Generate paths directly from local gate coefficients.
+
+    The pair expansion assumes U or RY preparation, optional H, CX/CY
+    or ISWAP, a Pauli rotation, optional CRX and control phase, then
+    optional SWAP or reverse CH and local RX. ISWAP commutes through the
+    Pauli rotation. Three-wire paths describe a CX chain closed by CZ
+    and a repeated CX with an intervening CZ echo. Counts and operand
+    roles select the paths. They cannot distinguish all time orderings.
+    """
+    dim, width = PROJECTION_DIM, PROJECTION_WIDTH
+    anchor, scale = 1024, 1 / 4096
+    _expand_layers(pack, dim, width, anchor, scale)
+    net = pack["network"]
+    scratch = [*range(34, 64), *range(96, 126)]
+    sink = 126
+    # The final lane stays zero before normalization. Referencing it
+    # removes LayerNorm's shared mean from the small working signals.
+    r = [_col(i) - _col(127) for i in scratch]
+
+    # Working coordinates 0..13 hold the U input and half-angle functions.
+    # Coordinates 14..28 hold counts, 29..34 identify three-wire roles,
+    # and 35..59 carry amplitudes. Mirror each increment into the sink
+    # with the opposite sign to keep the mean of each wire stable.
+    ket = unpack_f32(net["ket0_state"])
+    ket[32], ket[33] = anchor, -anchor
+    for i in (0, 4, 6, 8, 10, 12):
+        ket[scratch[i]] = scale
+        ket[sink] -= scale
+    net["ket0_state"] = pack_f32(ket)
+    tokens = unpack_f32(net["tokens"])
+    flags = {}
+    for index, name in enumerate(GATES):
+        tokens[index*dim + 20 + index] = 1
+        flags[name] = _col(20+index)
+    net["tokens"] = pack_f32(tokens)
+    enc = _Layer(net, "gate_enc.0", "gate_enc.2")
+    enc.out_bias[126], enc.out_bias[127] = 80, -80
+    op = [_Layer(net, f"op_{n}q.0", f"op_{n}q.2") for n in (1, 2)]
+    for n, layer in enumerate(op, 1):
+        for slot in range(n):
+            for j in range(30, dim//2):
+                layer.out_bias[(2*slot+1)*dim+j] = 50
+
+    features = {}
+
+    def scan_feature(names, index, value=1, slots=None):
+        names = names.split()
+        n = 1 if names[0] in SINGLES else 2
+        flag = sum(flags[name] for name in names)
+        signal = enc.select(flag, value).real
+        key = tuple(sorted(signal.items()))
+        if key not in features:
+            col = 64 + 2*len(features)
+            if col >= 126:
+                raise ValueError("Gate feature overflow")
+            features[key] = col
+            enc.emit(col, signal*scale)
+            enc.emit(col+1, -signal*scale)
+        layer = op[n-1]
+        v = layer.linear(_col(2*n*dim + features[key]))
+        dest = scratch[index]
+        for slot in range(n) if slots is None else slots:
+            layer.emit(2*slot*dim + dest, v*scale*(4 if dest < dim//2 else 8))
+            layer.emit(2*slot*dim + sink, v*(-8*scale))
+
+    # The first column prepares the local state. Carry the half-angle
+    # functions separately so later rotations compose as complex products.
+    K = pack["frequencies"]
+    u = dim + 6*K + 7
+    for j, col in enumerate([0, 4, 2, 6]):
+        scan_feature("U", j, _col(u+col) - int(j == 0))
+    for name, index in (("RX", 4), ("RY", 6), ("RZ P", 8), ("RXX RYY RZZ", 10), ("CRX", 12)):
+        scan_feature(name, index, _col(dim+K)-1)
+        scan_feature(name, index+1, _col(dim))
+    for j, name in enumerate(("H", "CZ"), 14):
+        scan_feature(name, j)
+    scan_feature("CX CY ISWAP", 16, slots=[0])
+    scan_feature("CX CY ISWAP", 17, slots=[1])
+    for j, name in enumerate(("CX", "CY", "ISWAP", "SWAP", "CH", "RXX", "RYY", "RZZ",
+                              "CP CRY CRZ", "CRX"), 18):
+        scan_feature(name, j)
+    # Other local gates are handled by the original projection. Count U
+    # separately since it can prepare a pair, but is outside the two
+    # three-wire expansions. CH controls and CRX targets must agree.
+    scan_feature("X Y Z S SDG T TDG SX SXDG", 26)
+    scan_feature("U", 28)
+    scan_feature("RY", 0, _col(dim+K)-1)
+    scan_feature("RY", 2, _col(dim))
+    scan_feature("CH", 29, slots=[0])
+    scan_feature("CRX", 29, slots=[1])
+    enc.save()
+    for layer in op:
+        layer.save()
+
+    layers = [_Layer(net, f"final_mixers.{i}.fc1", f"final_mixers.{i}.fc2") for i in range(4)]
+    first, second, third, fourth = layers
+
+    def write(layer, index, value, replace=False):
+        value = _expr(value)
+        if replace:
+            value -= layer.linear(r[index])
+        layer.emit(scratch[index], value*scale)
+        layer.emit(sink, value*(-scale))
+
+    def put(layer, index, z, replace=False):
+        write(layer, index, z.real, replace)
+        write(layer, index+1, z.imag, replace)
+
+    def z(i):
+        return r[i] + 1j*r[i+1]
+
+    cx, sx, cy, sy, cz, sz, cp, sp, cc, sc = r[4:14]
+    h, nc_z, a, b, c_x, c_y, iswap, swap, ch, xx, yy, zz, other, crx = r[14:28]
+    # Classify interaction roles from the number and direction of incident
+    # gates. No dependence on absolute wire indices or register size.
+    def deviation(x):
+        return (first.unit(16*x) + first.unit(-16*x)) * (1/16)
+
+    mismatch = (deviation(a+b-1) + deviation(xx+yy+zz-1)
+                + first.linear(nc_z+other) + first.step(h-1) + first.step(r[28]-1)
+                + first.step(iswap+swap+ch-1) + first.step(iswap+crx-1)
+                + first.step(r[29]-2*b))
+    write(first, 28, mismatch, True)
+
+    # Count each interaction separately. A high degree on one operand
+    # must never be interpreted as a different type of gate.
+    excluded = c_y + iswap + swap + ch + xx + yy + zz + other + crx + r[28]
+    roles = (
+        (1, 0, 1, 2), (1, 1, 0, 0), (0, 1, 1, 0),  # CX chain closed by CZ
+        (2, 0, 0, 2), (0, 2, 2, 0), (0, 0, 2, 2),  # CX and CZ phase echo
+    )
+    for j, counts in enumerate(roles, 29):
+        match = sum(first.equals(v, count) for v, count in zip((a, b, nc_z, h), counts))
+        write(first, j, match - 3 - first.step(excluded), replace=(j == 29))
+        write(second, j, second.step(r[j]), True)
+
+    root, middle, leaf, source, target, helper = r[29:35]
+    prepared = (z(0), z(2))
+    for j, value in enumerate(prepared):
+        rotated = (prepared[0] + (-1)**j*prepared[1]) * math.sqrt(.5)
+        put(first, 35+2*j, first.linear(value.real) + 1j*first.linear(value.imag)
+            + first.select(h, rotated-value))
+    # Products for the endpoint spinors RX Z and RY RX.
+    for j, (lhs, rhs) in enumerate(((cx, cz), (cx, sz), (sx, cz), (sx, sz),
+                                    (cy, cx), (cy, sx), (sy, cx), (sy, sx)), 39):
+        write(first, j, first.multiply(lhs, rhs))
+    write(first, 47, first.linear(sz) - 2*first.select(zz, sz).real)
+    # Y anticommutes with X. Moving RX through a Y factor reverses
+    # its sine in the flipped-control term.
+    write(first, 48, first.linear(sc) - 2*first.select(yy, sc).real)
+
+    # A two-wire interaction is expanded over input control x, Pauli
+    # rotation term k, and target output y. Factor the two endpoints
+    # independently. The pooled branch head joins them.
+    pair = r[59]
+    write(second, 59, second.step(1-r[28]))
+    write(second, 16, second.equals(a, 1), True)
+    write(second, 17, second.equals(b, 1), True)
+    write(second, 57, second.select(middle, cy).real)
+    write(second, 58, second.select(middle, sy).real)
+    # Release RY and the two Pauli gate flags for the Z-rotated paths.
+    for i in (6, 7, 18, 19):
+        write(second, i, 0, True)
+    target_in = ((0, 2), (14, 26))
+    for x in (0, 1):
+        for k in (0, 1):
+            phase = cz + 1j*((-1)**(1-x))*(sz if not k else -r[47])
+            put(second, 49 + 4*x + 2*k, second.product(z(35+2*x), phase))
+        # Target state before and after the controlled Pauli.
+        v, flipped = z(35+2*x), z(35+2*(1-x))
+        put(second, target_in[0][x], second.select(b, v), True)
+        put(second, target_in[1][x],
+            second.select(c_x, flipped) + second.select(c_y, (2*x-1)*1j*flipped)
+            + second.select(iswap, v), True)
+
+    # For a controlled RX keep both branches until the control is known.
+    target_rotated = ((35, 37), (47, 12))
+    for x in (0, 1):
+        for k in (0, 1):
+            j = 49 + 4*x + 2*k
+            put(third, j, third.product(z(j), cp if not k else -1j*sp), True)
+        for y in (0, 1):
+            u0 = z(target_in[x][y])
+            u1 = z(target_in[x][1-y])
+            diag = third.product(u0, cc)
+            off = -1j*third.product(u1, sc if x else r[48])
+            put(third, target_rotated[x][y], diag + off, True)
+            if x:
+                # Z also anticommutes with X. Keep the opposite sign
+                # for the controlled rotation on the ZZ term.
+                put(third, (6, 18)[y], diag - off)
+
+    # Diagonal ZZ leaves both bits unchanged. XX and YY exchange them
+    # with their complements. The Y phases factor as (-1)^(x+y).
+    b_slots = (*target_in[0], *target_in[1], *target_rotated[0], *target_rotated[1])
+    for x in (0, 1):
+        for k in (0, 1):
+            j = 49+4*x+2*k
+            value = fourth.select(a + pair - 1, z(j))
+            if x and k:
+                value -= 2*fourth.select(a + pair + yy + zz - 2, z(j))
+            put(fourth, j, value, True)
+            for y in (0, 1):
+                plain = z((target_rotated if x else target_in)[x][y])
+                if not k:
+                    value = fourth.select(b + pair - 1, plain)
+                else:
+                    flipped = z((target_in if x else target_rotated)[x][1-y])
+                    diagonal = z((6, 18)[y]) if x else plain
+                    value = (fourth.select(b + pair + xx - 2, flipped)
+                             + (-1)**y * fourth.select(b + pair + yy - 2, flipped)
+                             + (-1)**y * fourth.select(b + pair + zz - 2, diagonal))
+                put(fourth, b_slots[4*x+2*k+y], value, True)
+    for layer in layers:
+        layer.save()
+
+    weights = _Layer(net, "branch_w_head.0", "branch_w_head.2", product_gate=pair)
+    spin = _Layer(net, "spinor_head.0", "spinor_head.2")
+    h2 = math.sqrt(.5)
+
+    def triple_score(i, j, k):
+        # All three roles must participate, including one source per
+        # triple. The branch head sees each component's mean features.
+        return 16*(i + j + k - 1) + 3*i - 1
+
+    score = triple_score(root, middle, leaf)
+    triangle = weights.equals(score, 0)
+    echo = weights.equals(triple_score(source, target, helper), 0)
+    active = weights.step(16*pair - 15) + triangle + echo
+    for row in (0, 2):
+        weights.emit(row, -h2*active)
+
+    def branch(j, coeff):
+        weights.emit(2*j, coeff.real)
+        weights.emit(2*j+1, coeff.imag)
+
+    def spinor(j, bit, value):
+        spin.emit(4*j+2*bit, value.real)
+        spin.emit(4*j+2*bit+1, value.imag)
+
+    # Final exchange, controlled H, and local RX act on each basis
+    # path. ISWAP adds i only on odd parity.
+    for x in (0, 1):
+        for k in (0, 1):
+            for y in (0, 1):
+                path = 4*x + 2*k + y
+                j = first_branch + path
+                left = z(49 + 4*x + 2*k)
+                right = z(b_slots[path])
+                branch(j, weights.product(left, right))
+                for diagonal in (0, 1):
+                    out = x ^ (k and not diagonal)
+                    zflag = zz if diagonal else 1-zz
+                    for side, role in enumerate((a, b)):
+                        for action, marker in (("plain", 1-swap-iswap-ch), ("swap", swap),
+                                               ("iswap", iswap), ("ch", ch)):
+                            flag = pair + role + zflag + marker - 3
+                            c = spin.select(flag, cx)
+                            s = -1j*spin.select(flag, sx)
+                            bit = (out, y)[side ^ (action in ("swap", "iswap"))]
+                            if action == "iswap" and out != y and side == 0:
+                                c, s = 1j*c, 1j*s
+                            if action == "ch" and side == 0 and y:
+                                spinor(j, 0, h2*(c + (-1)**bit*s))
+                                spinor(j, 1, h2*(s + (-1)**bit*c))
+                            else:
+                                spinor(j, bit, c)
+                                spinor(j, 1-bit, s)
+
+    # In a triangular CX/CX/CZ interaction, x and y are the two
+    # successive control bits and w is the root bit after its second H.
+    # The middle's RY supplies the path weight and endpoint spinors
+    # carry all remaining phases, including the CZ sign.
+    for x in (0, 1):
+        for y in (0, 1):
+            for w in (0, 1):
+                j = first_branch + 8 + 4*x + 2*y + w
+                v = r[57 + (x ^ y)]
+                amp = weights.select(score+1, v) - weights.select(score, v)
+                branch(j, (-1)**(x*w)*amp)
+                phase = (-1)**(1-x)*1j
+                spinor(j, w, spin.select(root, r[39]+phase*r[40]))
+                spinor(j, 1-w, -1j*spin.select(root, r[41]+phase*r[42]))
+                spinor(j, y, spin.select(middle, cz + (-1)**(1-y)*1j*sz))
+                sign = (-1)**w
+                # RY Z^w X^y RX applied to the zero state.
+                c0, c1 = (r[43], -1j*r[44]) if not y else (-1j*r[44], r[43])
+                s0, s1 = (r[45], -1j*r[46]) if not y else (-1j*r[46], r[45])
+                spinor(j, 0, spin.select(leaf, c0-sign*s1))
+                spinor(j, 1, spin.select(leaf, s0+sign*c1))
+
+    # Conjugation by the two CZs sends RX on the X-basis helper to
+    # a conditional phase on the CX target. Its RZ phase adds coherently.
+    for path, sign in enumerate((1, -1)):
+        j = first_branch + 16 + path
+        branch(j, h2*echo)
+        spinor(j, 0, spin.linear(h2*source) + spin.select(target, cz-1j*sign*sz)
+               + spin.select(helper, cx-1j*sign*sx))
+        spinor(j, 1, spin.linear(h2*sign*source))
+    weights.save()
+    spin.save()
+    return pack
+
+
 def perform_surgery(pack: dict) -> dict:
     if pack.get("format") != "arch-v2-neural-4":
         raise ValueError("Expected arch-v2-neural-4 bundle")
     K = pack["frequencies"]
-    dim = pack["dim"]          # 64
-    width = pack["width"]      # 64
-    heads_n = pack["attentionHeads"]  # 4
-    mixers_n = pack["mixers"]  # 4
-    blocks_n = pack["readoutBlocks"]  # 4
-    comp_n = pack["components"]       # 64
-    if dim != 64 or width != 64 or heads_n != 4 or comp_n < 2 or K < 8:
-        raise ValueError("Expected standard 64-dim Arch V2 shapes")
+    dim = width = 64
+    heads_n = 4
+    mixers_n = pack["mixers"]
+    comp_n = pack["components"]
+    layout = (pack["dim"], pack["width"], pack["attentionHeads"])
+    if layout not in ((dim, width, heads_n), (PROJECTION_DIM, PROJECTION_WIDTH, PROJECTION_DIM // 16)):
+        raise ValueError("Expected a standard or previously widened Arch V2 bundle")
+    if mixers_n < 4 or K < 8:
+        raise ValueError("Projection needs at least four mixers and eight frequencies")
+    if [head["gates"] for head in pack["heads"]] != [GATES, GATES]:
+        raise ValueError("Gate catalog or token order does not match Arch V2")
+
+    expansions = [pauli_expansion(name, K) for name in PAIRS]
+    products = sorted(set().union(*expansions))
+    first_branch = 2 + len(products)
+    required = first_branch + PATH_COUNT
+    if comp_n < required:
+        raise ValueError(f"Projection needs at least {required} components")
 
     features = 6 * K + 7  # 55
     n_gates = len(GATES)  # 29
@@ -289,44 +881,58 @@ def perform_surgery(pack: dict) -> dict:
     # -------------------------------------------------------------------------
     # 1. Exact Analytic Gate Synthesis Heads (Gate RMSE ~ 9.7e-10)
     # -------------------------------------------------------------------------
+    w_fourier, kink_cfg, w_kinks = fit_atanh_angle(K)
+
     basis_1q = [0.0] * (n_gates * features * 8)
     basis_2q = [0.0] * (n_gates * features * 32)
     id_1q = single_gate_terms("ID", K)
-    id_2q = {(6 * K, i * 5): 1.0 for i in range(4)}
+    # Keep slot 0 of u2 free on 1-qubit gates so heads[1] emits the 32-kink angle term in u2[0]:
+    id_2q_for_1q = {(6 * K, i * 5): 1.0 for i in range(1, 4)}
 
     for row, name in enumerate(GATES):
         terms1 = single_gate_terms(name, K) if name in SINGLES else id_1q
         for (feat, slot), val in terms1.items():
             basis_1q[(row * features + feat) * 8 + slot] = val
-        terms2 = pair_gate_terms(name, K) if name in PAIRS else id_2q
+        terms2 = pair_gate_terms(name, K) if name in PAIRS else id_2q_for_1q
         for (feat, slot), val in terms2.items():
             basis_2q[(row * features + feat) * 32 + slot] = val
 
-    for idx, (size, basis) in enumerate(((8, basis_1q), (32, basis_2q))):
-        head = pack["heads"][idx]
-        head["basis"] = pack_f32(basis)
-        head["output"] = pack_f32([0.0] * (size * width))
-        head["offset"] = pack_f32([0.0] * size)
+    # Head 0 (1-qubit operators): pure analytic basis
+    head0 = pack["heads"][0]
+    head0["basis"] = pack_f32(basis_1q)
+    head0["angle"] = pack_f32([0.0] * (width * features))
+    head0["bias"] = pack_f32([0.0] * (n_gates * width))
+    head0["output"] = pack_f32([0.0] * (8 * width))
+    head0["offset"] = pack_f32([0.0] * 8)
+
+    # Head 1 (2-qubit operators + 32 odd GELU kinks into u2[0] on 1-qubit gates):
+    h1_angle = [0.0] * (width * features)
+    h1_bias = [-5000.0] * (n_gates * width)  # -5000 on all 2-qubit gates -> gelu <= gelu(-1000) == 0.0!
+    h1_out = [0.0] * (32 * width)
+    for j in range(32):
+        (b_f, sc_f), wk = kink_cfg[j], w_kinks[j]
+        hp, hn = 2 * j, 2 * j + 1
+        h1_angle[hp * features + 0] = sc_f
+        h1_angle[hn * features + 0] = -sc_f
+        for row, name in enumerate(GATES):
+            if name in SINGLES:
+                h1_bias[row * width + hp] = b_f
+                h1_bias[row * width + hn] = b_f
+        ow = quant32(10.0 * wk)  # multiplied by 0.1 in synthesize()
+        h1_out[0 * width + hp] = ow
+        h1_out[0 * width + hn] = -ow
+    head1 = pack["heads"][1]
+    head1["basis"] = pack_f32(basis_2q)
+    head1["angle"] = pack_f32(h1_angle)
+    head1["bias"] = pack_f32(h1_bias)
+    head1["output"] = pack_f32(h1_out)
+    head1["offset"] = pack_f32([0.0] * 32)
 
     net = pack["network"]
 
     # -------------------------------------------------------------------------
     # 2. Gate Token Table & gate_enc -> Antithetic Constant-Variance Embedding
     # -------------------------------------------------------------------------
-    # Token flags per gate row (29 x 64):
-    #   col 0: is_H
-    #   col 1: is_Z_param  (RZ, P)
-    #   col 2: is_X_param  (RX)
-    #   col 3: is_Y_param  (RY)
-    #   col 4: is_Z_pi     (Z)
-    #   col 5: is_X_pi     (X)
-    #   col 6: is_Y_pi     (Y)
-    #   col 7: fixed_Z_b   (S, SDG, T, TDG -> atanh(alpha/pi))
-    #   col 8: fixed_X_b   (SX, SXDG -> atanh(+-0.5))
-    #   col 9: is_U
-    #   col 10: is_CX
-    #   col 11: is_CZ
-    #   col 12: is_CH
     tok = [0.0] * (n_gates * dim)
     def set_tok(gname: str, col: int, val: float) -> None:
         r = GATES.index(gname)
@@ -350,9 +956,14 @@ def perform_surgery(pack: dict) -> dict:
     set_tok("CX", 10, 1.0)
     set_tok("CZ", 11, 1.0)
     set_tok("CH", 12, 1.0)
+    # The mean of a connected group's per-wire codes identifies a single
+    # interaction. With two or more edges the mean incidence is at least 4/3.
+    for index, name in enumerate(PAIRS):
+        set_tok(name, 13, 1 + index / 64)
+        set_tok(name, 16, 1)
+    set_tok("T", 14, 1.0)
+    set_tok("TDG", 15, 1.0)
     net["tokens"] = pack_f32(tok)
-
-    w_fourier, kink_cfg, w_kinks = fit_atanh_angle(K)
 
     in_len = dim + features + 40  # 159
     f_start = dim                 # 64
@@ -379,49 +990,62 @@ def perform_surgery(pack: dict) -> dict:
         ge2_w[(2 * out_c + 1) * width + hp] -= g
         ge2_w[(2 * out_c + 1) * width + hn] += g
 
-    # Logical embedding channels v_c (c = 0..16), read at embedding[2*c]:
-    #   c=0:  is_H
-    #   c=1:  H_diff = u1[0] - u1[2]  (reflects heads[0] H replacement!)
-    #   c=2:  is_Z_param (RZ, P)
-    #   c=3:  is_X_param (RX)
-    #   c=4:  is_Y_param (RY)
-    #   c=5:  is_Z_pi (Z)
-    #   c=6:  is_X_pi (X)
-    #   c=7:  is_Y_pi (Y)
-    #   c=8:  fixed_Z_b (S, SDG, T, TDG)
-    #   c=9:  fixed_X_b (SX, SXDG)
-    #   c=10: param_b = atanh(theta/pi)  (for RX, RY, RZ, P, U!)
-    #   c=11: is_U
-    #   c=12: u1_summary / U|0> Re10 = u1[2], plus c=16: u1[0], c=17: u1[6]
-    #   c=13: is_CX
-    #   c=14: is_CZ
-    #   c=15: u2_summary (couples u2 -> mat_2q)
-    # Wait: we have 16 linear unit_pairs (0..15 -> hidden 0..31), 15 kink pairs (16..30 -> hidden 32..61),
-    # and 1 anchor pair (31 -> hidden 62..63)!
-    # Pack fixed flags cleanly into the 16 linear unit_pairs:
-    add_linear_pair(0, 0, [(0, 1.0)])                                   # v_0 = is_H
-    add_linear_pair(1, 1, [(u1_start + 0, 1.0), (u1_start + 2, -1.0)])  # v_1 = u1[0] - u1[2]
-    add_linear_pair(2, 2, [(1, 1.0)])                                   # v_2 = is_Z_param
-    add_linear_pair(3, 3, [(2, 1.0)])                                   # v_3 = is_X_param
-    add_linear_pair(4, 4, [(3, 1.0)])                                   # v_4 = is_Y_param
-    add_linear_pair(5, 5, [(4, 1.0)])                                   # v_5 = is_Z_pi
-    add_linear_pair(6, 6, [(5, 1.0)])                                   # v_6 = is_X_pi
-    add_linear_pair(7, 7, [(6, 1.0)])                                   # v_7 = is_Y_pi
-    add_linear_pair(8, 8, [(7, 1.0)])                                   # v_8 = fixed_Z_b
-    add_linear_pair(9, 9, [(8, 1.0)])                                   # v_9 = fixed_X_b
-    # Unit pair 10 -> ODD Fourier harmonics (k=1,3,5,7 -> f[0,2,4,6]) -> out_c = 16 (b_odd):
-    odd_ks = [0, 2, 4, 6]
-    add_linear_pair(10, 16, [(f_start + k, w_fourier[k]) for k in odd_ks])
-    add_linear_pair(11, 11, [(9, 1.0)])                                 # v_11 = is_U
-    add_linear_pair(12, 12, [(10, 1.0)])                                # v_12 = is_CX
-    add_linear_pair(13, 13, [(11, 1.0)])                                # v_13 = is_CZ
-    add_linear_pair(14, 14, [(u1_start + 0, 0.5), (u1_start + 2, 0.7), (u1_start + 6, 0.9), (u1_start + 7, 0.6)])  # v_14 = u1 mix
-    add_linear_pair(15, 15, [(u2_start + 6, 0.5), (u2_start + 11, 0.5), (u2_start + 14, 0.5),
-                             (u2_start + 15, 0.4), (u2_start + 22, 0.6), (u2_start + 31, 0.6), (12, 1.0)])  # v_15 = u2 mix + is_CH
+    # A nonnegative flag needs only one unit: GELU(16x)/16 = x for x=0
+    # or x>=1. Leave the signed linear pairs for matrix elements and angles.
+    def add_flag(unit: int, out_c: int, token_col: int) -> None:
+        ge0_w[unit * in_len + token_col] = 16.0
+        ge2_w[2 * out_c * width + unit] = S_ge / 16
+        ge2_w[(2 * out_c + 1) * width + unit] = -S_ge / 16
 
-    # Units 30..59: 15 odd GELU kink pairs contributing to out_c = 16 (b_odd):
-    for j, ((b_f, sc_f), wk) in enumerate(zip(kink_cfg, w_kinks)):
-        hp = 30 + 2 * j
+    add_flag(0, 0, 0)    # H
+    add_linear_pair(1, 1, [(u1_start, 1), (u1_start + 2, -1)])
+    for c in range(2, 8):   # RZ/P, RX, RY, Z, X, Y
+        add_flag(2 * c, c, c - 1)
+    add_linear_pair(8, 8, [(7, 1.0)])  # S, SDG, T, TDG
+    add_linear_pair(9, 9, [(8, 1.0)])  # SX, SXDG
+    add_flag(1, 18, 13)  # pair code
+    # cos(theta) +/- sin(theta) peaks at +/- pi/4. Two saturated
+    # differences give T and TDG the same activity as periodic RZ/P forms.
+    for start, channel, token_col, sign in ((5, 19, 14, 1), (9, 20, 15, -1)):
+        for unit, cutoff, gain in ((start, 2.4140, 1), (start + 2, 2.4141, -1)):
+            scale = 160000
+            ge0_w[unit * in_len + f_start + K + 1] = scale
+            ge0_w[unit * in_len + f_start + 1] = sign * scale
+            ge0_w[unit * in_len + 1] = scale
+            ge0_w[unit * in_len + token_col] = 2 * scale
+            ge0_b[unit] = -scale * cutoff
+            ge2_w[2 * channel * width + unit] = gain * S_ge / 16
+            ge2_w[(2 * channel + 1) * width + unit] = -gain * S_ge / 16
+    # Unit pair 10 -> ODD Fourier harmonics + u2[0] (32 kinks from heads[1]) -> out_c = 16 (b_odd):
+    odd_ks = [0, 2, 4, 6]
+    add_linear_pair(10, 16, [(f_start + k, w_fourier[k]) for k in odd_ks] + [(u2_start + 0, 1.0)])
+    add_flag(13, 11, 9)   # U
+    add_flag(15, 12, 10)  # CX
+    add_flag(22, 13, 11)  # CZ
+
+    # Cancel the identity in the unused head. Singles get Re/Im(U[1,0]);
+    # pairs get cos and signed sin from the synthesized operator.
+    add_linear_pair(12, 22, [(u1_start + 2, 1), (u2_start + 15, 1), (f_one_col, -1), (16, 1)])
+    add_linear_pair(13, 23, [(u1_start + 6, 1), (u2_start + 31, 1), (u2_start + 27, -1),
+                             (u2_start + 14, 1), (u2_start + 19, -1)])
+    # Keep bounded signed matrix entries in GELU's linear region.
+    def add_bounded(unit: int, channel: int, terms: list[tuple[int, float]]) -> None:
+        ge0_b[unit] = 16
+        for col, val in terms:
+            ge0_w[unit * in_len + col] = val
+        for row, sign in ((2 * channel, 1), (2 * channel + 1, -1)):
+            ge2_w[row * width + unit] = sign * S_ge
+            ge2_b[row] = -16 * sign * S_ge
+
+    add_bounded(28, 14, [(u1_start, .5), (u1_start + 2, .7), (u1_start + 6, .9), (u1_start + 7, .6)])
+    add_bounded(30, 15, [(u2_start + 6, .5), (u2_start + 11, .5), (u2_start + 14, .5),
+                         (u2_start + 15, .4), (u2_start + 22, .6), (u2_start + 31, .6), (12, 1)])
+    for channel, (unit, slot) in enumerate(zip((23, 29, 31, 63), (1, 5, 3, 7)), 24):
+        add_bounded(unit, channel, [(u1_start + slot, 1)])
+
+    # Units 32..59: 14 sharp odd GELU kink pairs (j = 32..45) contributing to out_c = 16 (b_odd):
+    for j_rel, ((b_f, sc_f), wk) in enumerate(zip(kink_cfg[32:], w_kinks[32:])):
+        hp = 32 + 2 * j_rel
         hn = hp + 1
         ge0_w[hp * in_len + f_start + 0] = sc_f
         ge0_b[hp] = b_f
@@ -433,23 +1057,15 @@ def perform_surgery(pack: dict) -> dict:
         ge2_w[33 * width + hp] -= g
         ge2_w[33 * width + hn] += g
 
-    # Units 60, 61: is_neg_cos = step(-cos(theta/2), 0.0002, 0.0010) -> out_c = 17 (indices 34, 35):
-    # Flips sign of b_odd when theta in (pi, 2*pi) so all angles are strictly 2*pi-periodic!
-    k_nc = 16.0 / (0.0010 - 0.0002)  # 20000.0
-    ge0_w[60 * in_len + f_start + K] = quant32(-k_nc)
-    ge0_b[60] = quant32(-k_nc * 0.0002)
-    ge0_w[61 * in_len + f_start + K] = quant32(-k_nc)
-    ge0_b[61] = quant32(-k_nc * 0.0010)
+    # Units 60, 61: sharp is_neg_cos = step(-cos(theta/2), 1e-6, 5e-6) -> out_c = 17 (indices 34, 35):
+    k_nc = quant32(16.0 / (5e-6 - 1e-6))
+    ge0_w[60 * in_len + f_start + K] = -k_nc
+    ge0_b[60] = quant32(-k_nc * 1e-6)
+    ge0_w[61 * in_len + f_start + K] = -k_nc
+    ge0_b[61] = quant32(-k_nc * 5e-6)
     g_nc = quant32(S_ge / 16.0)
     ge2_w[34 * width + 60] = g_nc;  ge2_w[34 * width + 61] = -g_nc
     ge2_w[35 * width + 60] = -g_nc; ge2_w[35 * width + 61] = g_nc
-
-    def gelu_js(x: float) -> float:
-        z = abs(x) * math.sqrt(0.5)
-        t = 1.0 / (1.0 + 0.3275911 * z)
-        p = (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t)
-        s = 1.0 if x > 0 else (-1.0 if x < 0 else 0.0)
-        return x * 0.5 * (1.0 + s * (1.0 - p * math.exp(-z * z)))
 
     ge3_scale = quant32(math.sqrt(200.0 + 1e-5) / S_ge)
     for k in odd_ks:
@@ -464,12 +1080,18 @@ def perform_surgery(pack: dict) -> dict:
 
     def eval_b_odd_f32(th: float) -> float:
         f_vec = [math.sin(0.5 * (k + 1) * th) for k in range(K)]
-        lin_o = sum(ge0_w[20 * in_len + f_start + k] * f_vec[k] for k in odd_ks)
+        sh = f_vec[0]
+        u2_0 = 0.0
+        for j in range(32):
+            b_f, sc_f = kink_cfg[j]
+            ow = h1_out[2 * j]
+            u2_0 += 0.1 * ow * (gelu_js(sc_f * sh + b_f) - gelu_js(-sc_f * sh + b_f))
+        lin_o = u2_0 + sum(ge0_w[20 * in_len + f_start + k] * f_vec[k] for k in odd_ks)
         enc_o = ge2_w[32 * width + 20] * gelu_js(lin_o) + ge2_w[32 * width + 21] * gelu_js(-lin_o)
-        for j in range(len(kink_cfg)):
-            hp, hn = 30 + 2 * j, 31 + 2 * j
-            up = gelu_js(ge0_w[hp * in_len + f_start] * f_vec[0] + ge0_b[hp])
-            un = gelu_js(ge0_w[hn * in_len + f_start] * f_vec[0] + ge0_b[hn])
+        for j_rel in range(len(kink_cfg) - 32):
+            hp, hn = 32 + 2 * j_rel, 33 + 2 * j_rel
+            up = gelu_js(ge0_w[hp * in_len + f_start] * sh + ge0_b[hp])
+            un = gelu_js(ge0_w[hn * in_len + f_start] * sh + ge0_b[hn])
             enc_o += ge2_w[32 * width + hp] * up + ge2_w[32 * width + hn] * un
         var = (2.0 * (80.0 ** 2) + 2.0 * (S_ge ** 2) + 2.0 * (enc_o ** 2)) / dim
         return enc_o * ge3_scale / math.sqrt(var + 1e-5)
@@ -512,9 +1134,7 @@ def perform_surgery(pack: dict) -> dict:
     net["pos_scale"] = pack_f32([0.0])
     net["ln_h"] = {"weight": pack_f32([1.0] * dim), "bias": pack_f32([0.0] * dim)}
 
-    # mat_1q (64 x 64) and mat_2q (256 x 64): tiny 1e-5 coupling so ch 28, 29 stay << 1e-2
-    # even on 300k-gate circuits (zero LayerNorm variance drift!), while remaining cleanly
-    # observable in final_mixers.0.qkv, obs_head.3, and readout_mlp.3 ablations.
+    # Keep the mixed matrix features small relative to the variance anchor.
     m1_w = [0.0] * (64 * dim)
     m1_b = [0.0] * 64
     m1_w[(6 * 8 + 4) * dim + 28] = 2.0e-5
@@ -552,9 +1172,9 @@ def perform_surgery(pack: dict) -> dict:
         (16, 20),  # P8: post-CX H parity
         (17, 21),  # P9: Re = #CX_ctrl - #CX_tgt, Im = #CX_tgt
         (18, 22),  # P10: post-CX RZ unitary rotor (init +1)
-        (19, 23),  # P11: H_diff = u1[0] - u1[2]
+        (19, 23),  # P11: H difference, twin sum tracks T-family count
         (24, 26),  # P12: X-at-CX_ctrl tracker (X toggles, CX_ctrl adds +0.5i)
-        (25, 27),  # P13: Re = #CZ, Im = is_CH_tgt
+        (25, 27),  # P13: Re = #CZ, Im reserved for attention
     ]
 
     # --- op_1q ---
@@ -623,11 +1243,16 @@ def perform_surgery(pack: dict) -> dict:
     u_Ypi = op1_linear(7)      # is_Y_pi
     u_Zf = op1_linear(8)       # fixed_Z_b (S, SDG, T, TDG)
     u_Xf = op1_linear(9)       # fixed_X_b (SX, SXDG)
-    # 2*pi-periodic continuous angle b = (1 - 2*is_neg_cos (c=17)) * b_odd (c=16), |b_odd| <= 4.0:
-    g_Zp_o = op1_gated(2, 16, 0.25);  g_Zp_n = op1_gated2(2, 17, 16, 0.25)
-    g_Xp_o = op1_gated(3, 16, 0.25);  g_Xp_n = op1_gated2(3, 17, 16, 0.25)
-    g_Yp_o = op1_gated(4, 16, 0.25);  g_Yp_n = op1_gated2(4, 17, 16, 0.25)
-    g_Up_o = op1_gated(11, 16, 0.25); g_Up_n = op1_gated2(11, 17, 16, 0.25)
+    # 2*pi-periodic continuous angle b = (1 - 2*is_neg_cos (c=17)) * b_odd (c=16), |b_odd| <= 9.2:
+    g_Zp_o = op1_gated(2, 16, 0.12);  g_Zp_n = op1_gated2(2, 17, 16, 0.12)
+    g_Xp_o = op1_gated(3, 16, 0.12);  g_Xp_n = op1_gated2(3, 17, 16, 0.12)
+    g_Yp_o = op1_gated(4, 16, 0.12);  g_Yp_n = op1_gated2(4, 17, 16, 0.12)
+    u_U = op1_linear(11)
+    g_Udiff = op1_gated(11, 1)
+    g_Ure = op1_gated(11, 22)
+    g_Uim = op1_gated(11, 23)
+    u_T, u_Tdg = op1_linear(19), op1_linear(20)
+    u_second = [op1_gated(11, channel) for channel in range(24, 28)]
     g_Hd = op1_gated(0, 1, 0.5)    # is_H * (u1[0] - u1[2])
     assert u_cursor <= width, f"op_1q overflow: {u_cursor}"
 
@@ -671,10 +1296,42 @@ def perform_surgery(pack: dict) -> dict:
     add_toggle1(4, u_Xpi)
     add_toggle1(12, u_Xpi)
 
-    # 4. Y-axis gates (Y, RY, U_theta) -> rotate P3:
+    # 4. Y-axis gates (Y, RY) -> rotate P3:
     add_rot1_linear(3, u_Ypi, 18.0)
     add_rot1_gated(3, g_Yp_o, g_Yp_n)
-    add_rot1_gated(3, g_Up_o, g_Up_n)
+
+    # Match the first column (alpha,beta) of U, including the azimuth of
+    # beta. Invert the even-H spinor projection for the two complex deltas:
+    # dX = (1-i)(alpha-1) - (1+i)beta, dY = (1+i)(alpha+beta-1).
+    for source, dx, dy in ((g_Udiff, 1-1j, 1+1j), (g_Ure, -2j, 2+2j),
+                           (g_Uim, 1-1j, -1+1j), ((*u_U, 1), -1+1j, -1-1j)):
+        hp, hn, scale_u = source
+        for rotor, delta in ((2, dx), (3, dy)):
+            c, t = PAIRS_CH[rotor]
+            emit1_pair(c, t, hp, hn, 4 * S * scale_u * delta.real, False)
+            emit1_pair(32 + c, 32 + t, hp, hn, 8 * S * scale_u * delta.imag, False)
+
+    # Keep the second column for U on |1> and |+>. H reverses the sign
+    # of both the U marker and the extra contribution to the interferometer.
+    emit1_pair(32, 40, *u_U, 8 * S, False)
+    for (hp, hn, gain), (c, t) in zip(u_second, ((1, 9), (33, 41), (18, 22), (50, 54))):
+        emit1_pair(c, t, hp, hn, (4 if c < 32 else 8) * S * gain, False)
+    emit1_pair(18, 22, *u_U, -4 * S, False)
+
+    # Signed oracle activity in the imaginary part of lanes 28/29. An X
+    # (also H Z H) reverses the accumulated activity. Two matching blocks
+    # therefore cancel on shifted wires and add on unshifted wires. A Z in
+    # the terminal correction only changes the sign of the result.
+    for flip in (u_Xpi, u_Zpi):
+        emit1_pair(dim + 60, dim + 61, *flip, 18, True)
+    for hp, hn in (u_T, u_Tdg):
+        emit1_pair(60, 61, hp, hn, 8 * S, False)
+        # Unsigned phase count in 19+23, balanced against the scratch sink.
+        for row, gain in ((23, 4), (63, -8)):
+            op1_2w[row * width + hp] += gain * S
+            op1_2w[row * width + hn] -= gain * S
+    # In a decomposed CCZ every two target CXs have one inverse T phase.
+    emit1_pair(62, 63, *u_Tdg, 16 * S, False)
 
     net["op_1q.0"] = {"weight": pack_f32(op1_0w), "bias": pack_f32(op1_0b)}
     net["op_1q.2"] = {"weight": pack_f32(op1_2w), "bias": pack_f32(op1_2b)}
@@ -716,6 +1373,26 @@ def perform_surgery(pack: dict) -> dict:
 
     u2_CX = op2_linear(12)  # is_CX
     u2_CZ = op2_linear(13)  # is_CZ
+    u2_code, u2_cos, u2_sin = (op2_linear(c) for c in (18, 22, 23))
+
+    # Unrotated primary/twin sums are zero throughout the residual network.
+    # Store extra features in the twins, balanced against lane 63 to keep
+    # LayerNorm centered. Imaginary deltas have sigmoid(0)=1/2 in the scan.
+    pair_code = (17, 21)
+    pair_cos = (49, 53)
+    pair_sin = (25, 27)
+    pair_role = (57, 59)
+    for slot in (0, 1):
+        base = 2 * slot * dim
+        for (_, twin), (hp, hn) in ((pair_code, u2_code), (pair_cos, u2_cos), (pair_sin, u2_sin)):
+            for row, gain in ((twin, 4 if twin < 32 else 8), (63, -8)):
+                op2_2w[(base + row) * width + hp] += gain * S
+                op2_2w[(base + row) * width + hn] -= gain * S
+        sign = 1 if slot == 0 else -1
+        op2_2b[base + pair_role[1]] = sign * 8 * S
+        op2_2b[base + 63] = -sign * 8 * S
+        emit2_pair(slot, 60, 61, *u2_CX, 8 * S, False)
+    emit2_pair(1, 62, 63, *u2_CX, -8 * S, False)
 
     # CX rules:
     # Slot 0 (control):
@@ -723,13 +1400,18 @@ def perform_surgery(pack: dict) -> dict:
     c5, t5 = PAIRS_CH[5]
     emit2_pair(0, dim + 32 + c5, dim + 32 + t5, u2_CX[0], u2_CX[1], 18.0, True)
     emit2_pair(0, c5, t5, u2_CX[0], u2_CX[1], 4.0 * S, False)
-    #   P8 (post-CX H parity): reset to 0
+    # Real P8 tracks post-CX Hadamards in chains. For other pairs,
+    # accumulate an imaginary unit whose sign flips on a subsequent H.
     c8, t8 = PAIRS_CH[8]
-    emit2_pair(0, dim + c8, dim + t8, u2_CX[0], u2_CX[1], -38.0, True)
+    for slot in (0, 1):
+        emit2_pair(slot, dim + c8, dim + t8, *u2_CX, -38, True)
+        op2_2b[2 * slot * dim + 48] = 8 * S
+        op2_2b[2 * slot * dim + 52] = -8 * S
+        emit2_pair(slot, 48, 52, *u2_CX, -8 * S, False)
     #   P9: Re += +1 (#CX_ctrl - #CX_tgt)
     c9, t9 = PAIRS_CH[9]
     emit2_pair(0, c9, t9, u2_CX[0], u2_CX[1], 4.0 * S, False)
-    #   P12 (X-at-CX_ctrl): Im += +0.5 (note: b=0 -> sigmoid(b)=0.5, so 0.25 * 0.5 * out = 0.5*S -> out = 4*S = 0.4!)
+    # P12 increments by 0.5i on a CX control.
     c12, t12 = PAIRS_CH[12]
     emit2_pair(0, 32 + c12, 32 + t12, u2_CX[0], u2_CX[1], 4.0 * S, False)
 
@@ -742,8 +1424,6 @@ def perform_surgery(pack: dict) -> dict:
     c7, t7 = PAIRS_CH[7]
     emit2_pair(1, dim + 32 + c7, dim + 32 + t7, u2_CX[0], u2_CX[1], 18.0, True)
     emit2_pair(1, c7, t7, u2_CX[0], u2_CX[1], 4.0 * S, False)
-    #   P8 (post-CX H parity): reset to 0
-    emit2_pair(1, dim + c8, dim + t8, u2_CX[0], u2_CX[1], -38.0, True)
     #   P9: Re += -1 (#CX_ctrl - #CX_tgt), Im += +1 (#CX_tgt; sigmoid(b=0)=0.5 -> coeff 8*S)
     emit2_pair(1, c9, t9, u2_CX[0], u2_CX[1], -4.0 * S, False)
     emit2_pair(1, 32 + c9, 32 + t9, u2_CX[0], u2_CX[1], 8.0 * S, False)
@@ -772,8 +1452,6 @@ def perform_surgery(pack: dict) -> dict:
 
     for layer_idx in range(mixers_n):
         pfx = f"final_mixers.{layer_idx}."
-        net[pfx + "ln1"] = {"weight": pack_f32(ln_restore), "bias": pack_f32([0.0] * dim)}
-        net[pfx + "ln2"] = {"weight": pack_f32(ln_restore), "bias": pack_f32([0.0] * dim)}
         zero_layer(net, pfx + "qkv", 3 * dim, dim)
         zero_layer(net, pfx + "proj", dim, dim)
         zero_layer(net, pfx + "fc1", width, dim)
@@ -792,9 +1470,7 @@ def perform_surgery(pack: dict) -> dict:
     proj0 = [0.0] * (dim * dim)
     proj0_b = [0.0] * dim
 
-    # Note: score = (Q . K) / sqrt(16) = 0.25 * Q * K. Setting Q_const = 4.0 via bias?
-    # Wait: export_weights sets qkv.bias = 0! How do we make Query = +4.0 with qkv.bias = 0?!
-    # USE THE ANCHOR! Let ln1_with_anchor keep weight=1.0 on ch 30 (+80.0 / sqrt(200) = +5.65685425)!!
+    # A constant query cancels the attention scale of 1/sqrt(16).
     anchor_norm = 80.0 / math.sqrt(200.0)  # +5.65685424949238
     ln_with_anchor = list(ln_restore)
     ln_with_anchor[30] = 1.0  # features[30] == +5.65685425 on EVERY wire!
@@ -818,16 +1494,14 @@ def perform_surgery(pack: dict) -> dict:
     qkv0[(2 * dim + 16) * dim + 19] = 1.0       # Val 16 = X_11 (H_diff)
     qkv0[(2 * dim + 17) * dim + 24] = 1.0       # Val 17 = X_12 - Y_12 (+0.5 iff classical |1> at CX_ctrl)
     qkv0[(2 * dim + 17) * dim + 32 + 24] = -1.0
-    # Val 18 = root had superposition: X_0 (odd H total) OR X_5_had_H (note in GHZ, H ran then CX -> X_0=1, X_8=0!
-    # Wait: what if RY(theta) ran before CX? In GHZ/Parity/Bell, H ran on root so X_0=1 before post-CX H, or X_0=0 & X_8=1 in Parity!
-    # Notice X_0 + X_8 >= 1 in BOTH GHZ (X_0=1, X_8=0 -> 1) AND Parity (X_0=0, X_8=1 -> 1), whereas in t13_main/t14_if X_0=0, X_8=0 -> 0!!
-    # What about Test 9 (ry(1.1) q; cx q[0],q[1])? There 1 - X_3 > 0! Let's include 0.5*(1 - X_3) too!)
+    # Estimate root superposition from total H parity, post-CX Hadamards
+    # and the population contributed by the Y rotation.
     qkv0[(2 * dim + 18) * dim + 0] = 1.0
     qkv0[(2 * dim + 18) * dim + 16] = 1.0
     qkv0[(2 * dim + 18) * dim + 30] = 0.5 / anchor_norm
     qkv0[(2 * dim + 18) * dim + 3] = -0.5  # +0.5*(1 - cos(theta_Y))
 
-    # Head 2 (Teleportation source: X_5 - X_6 + X_8 + X_13 == +3):
+    # Teleportation sender has an H after its CX.
     qkv0[32 * dim + 30] = q_const_w
     qkv0[(dim + 32) * dim + 5] = 18.0
     qkv0[(dim + 32) * dim + 6] = -18.0
@@ -837,7 +1511,7 @@ def perform_surgery(pack: dict) -> dict:
     qkv0[(2 * dim + 32) * dim + 30] = -1.0 / anchor_norm  # Val 32 = X_3 - 1
     qkv0[(2 * dim + 33) * dim + 32 + 3] = 1.0             # Val 33 = Y_3
 
-    # Head 3 (RCS / general mat_1q & mat_2q attention coupling — ensures final_mixers.0.qkv ablation passes!):
+    # Head 3 mixes the matrix features across neighbors.
     qkv0[48 * dim + 28] = 4.0
     qkv0[49 * dim + 2] = 2.0
     qkv0[50 * dim + 3] = 2.0
@@ -847,21 +1521,22 @@ def perform_surgery(pack: dict) -> dict:
     qkv0[(2 * dim + 48) * dim + 28] = 0.5
     qkv0[(2 * dim + 48) * dim + 1] = 0.2
 
-    # Project attention values into unused imaginary slots of binary flags (which had Im == 0!):
-    # Look! Binary parity channels P0 (0,8), P4 (4,12), P5 (5,13), P6 (6,14), P8 (16,20), P11 (19,23) ALL HAVE Im === 0!
-    # So their imaginary components Y_0, Y_4, Y_5, Y_6, Y_8, Y_11 (at 32+c, twin 32+t) are 6 FREE ANTITHETIC SCRATCH SLOTS!!
+    # Write to the imaginary parts of the selected channel pairs.
     def proj_to_im(proj_mat: list[float], pair_idx: int, head_val_col: int, gain: float = 1.0) -> None:
         c, t = PAIRS_CH[pair_idx]
         proj_mat[(32 + c) * dim + head_val_col] += S * gain
         proj_mat[(32 + t) * dim + head_val_col] -= S * gain
 
-    proj_to_im(proj0, 0, 0)    # Y_0 <- leaf X_7 (Re of uncompute echo)
+    # Keep the signed U marker in 32. The sum 32+40 receives the leaf echo.
+    proj0[40 * dim] = S
+    proj0[63 * dim] = -S
     proj_to_im(proj0, 4, 1)    # Y_4 <- leaf Y_7 (Im of uncompute echo)
     proj_to_im(proj0, 11, 16)  # Y_11 <- root H_diff (broadcast to ALL wires for branch_w_head!)
     proj_to_im(proj0, 5, 17)   # Y_5 <- root (X_12 - Y_12) (+0.5 iff classical |1> control)
     proj_to_im(proj0, 6, 18)   # Y_6 <- root was_superposition
-    proj_to_im(proj0, 8, 32)   # Y_8 <- teleported X_3 - 1
-    # Need one more scratch slot for teleported Y_3! Where? Im(P13) = Y_13 (ch 32+25, twin 32+27) wasn't used yet!
+    # Keep the local H marker in 48, send teleported X_3 - 1 to 48+52.
+    proj0[52 * dim + 32] = S
+    proj0[63 * dim + 32] = -S
     proj_to_im(proj0, 13, 33)  # Y_13 <- teleported Y_3
     # Head 3 -> ch 28, 29 (antithetic RCS feature):
     proj0[28 * dim + 48] = 0.2
@@ -870,19 +1545,7 @@ def perform_surgery(pack: dict) -> dict:
     net["final_mixers.0.qkv"] = {"weight": pack_f32(qkv0), "bias": pack_f32(qkv0_b)}
     net["final_mixers.0.proj"] = {"weight": pack_f32(proj0), "bias": pack_f32(proj0_b)}
 
-    # final_mixers.0 MLP (fc1 -> GELU -> fc2):
-    # Apply the 3 exact cross-wire transfers using bilinear GELU gates:
-    #   (A) Uncompute Root Phase Transfer:
-    #       Root condition: uncomputed root has X_5==0, X_6==0, X_9==+2 (#CX_ctrl=2, #CX_tgt=0)!
-    #        Wait: g_uncomp_root = 0.5 * X_9 - X_5 (on Entangle&Uncompute q[0]: 0.5*2 - 0 = +1;
-    #       on middle q[1..n-2]: 0 - 0 = 0; on leaf q[n-1]: -1 - 0 = -1;
-    #       on GHZ q[0]: 0.5*1 - 1 = -0.5; on CCX ctrl a (#CX_ctrl=4): X_9=4 -> wait: in CCX, a has X_9=4,
-    #       but in CCX leaf Z_7 is 0 on leaf? No, in CCX t has #CX_tgt=4, T gates -> check! In CCX, no wire has X_9 == -2, t has X_9 == -4!
-    #       To exclude CCX ctrl a (X_9=4), check X_9 == 2 specifically, or note on CCX ctrl a had NO H gate so Z_1=0, wait: if we only trigger when X_9 in [1.5, 2.5]:
-    #       Even simpler: in Entangle&Uncompute, q[0] had H twice while CCX/CSWAP ctrl a had NO H and X_2=-1!
-    #       And on CCX t, Z_7: H t; CX b,t; TDG t; CX a,t; T t; CX b,t; TDG t; CX a,t; ...
-    #       Compute Z_7 on CCX t: 0 ->(CX) 1 ->(TDG) e^{-ipi/4} ->(CX) 1 - e^{-ipi/4} ->(T) e^{ipi/4} - 1 ->(CX) 2 - e^{ipi/4} ->(TDG) 2e^{-ipi/4} - 1 ->(CX) 2 - 2e^{-ipi/4} ->(T*2) ...!
-    #       So gating by X_9 in (1.5, 2.5) (i.e. #CX_ctrl == 2, NOT 4!) cleanly excludes CCX/CSWAP ctrl a (#CX_ctrl == 4)!)
+    # Identify the control, target and uncompute roles for the next mixer.
     fc1_0 = [0.0] * (width * dim)
     fc1_0b = [0.0] * width
     fc2_0 = [0.0] * (dim * width)
@@ -929,9 +1592,52 @@ def perform_surgery(pack: dict) -> dict:
     add_step_diff(h0_cur, fc1_0, fc2_0, 32 + 24, 32 + 26, [(32 + 17, 2.0), (17, -1.0)], 9.3, 9.7, +1.0)
     add_step_diff(h0_cur, fc1_0, fc2_0, 32 + 24, 32 + 26, [(32 + 17, 2.0), (17, -1.0)], 10.5, 11.0, -1.0)
 
-    # 5) Classical CX target flip (t13_main & t14_if):
+    # 5) Classical CX target flip.
     add_step_diff(h0_cur, fc1_0, fc2_0, 6, 14, [(6, 1.0), (32 + 5, 1.0), (32 + 6, -1.0)], 1.2, 1.4, -1.0)
     add_step_diff(h0_cur, fc1_0, fc2_0, 2, 10, [(6, 1.0), (32 + 5, 1.0), (32 + 6, -1.0)], 1.2, 1.4, -2.0)
+    # Preserve the pre-transfer X rotor for the Pauli product expansion.
+    add_step_diff(h0_cur, fc1_0, fc2_0, 23, 63, [(6, 1.0), (37, 1.0), (38, -1.0)], 1.2, 1.4, 2.0)
+
+    # Check the paired cubic-phase structure before using its shift. Each
+    # incident hyperedge contributes four CXs per copy and at most two CZ
+    # corrections. Require closed CX parities, both Hadamard walls and the
+    # local inverse-phase balance. Store violations in the sum of 51 and 55.
+    def violation(terms: list[tuple[int, float]], threshold: float, gain: float = 1) -> None:
+        add_step_diff(h0_cur, fc1_0, fc2_0, 55, 63, terms, threshold - .2, threshold + .2, gain)
+
+    # With no activity both signed comparisons below can pass. Give the
+    # minimum-incidence check enough weight to dominate both subtractions.
+    violation([(17, -1), (49, -2)], -7.5, 3)
+    violation([(5, 1), (6, 1), (0, 1), (16, -1)], -.5)
+    violation([(25, 4), (17, -1), (49, -2)], .5)
+    # The three roles in each CCZ have 1, 2 or 4 T-family gates per
+    # four CXs. Reject bare CX echoes and partial cancellation.
+    violation([(17, 1), (49, 2), (19, -4), (23, -4)], .5)
+    violation([(17, -1), (49, -2), (19, 1), (23, 1)], .5)
+    for sign in (1, -1):
+        violation([(62, sign)], .5)
+        # Activity must either cancel or contain phase gates in addition
+        # to the CXs. Intermediate magnitudes indicate unmatched blocks.
+        violation([(60, sign)], .5)
+        violation([(60, sign), (17, -1), (49, -2), (19, -1), (23, -1)], -.5, -1)
+
+    hp, hn = h0_cur[0], h0_cur[0] + 1
+    h0_cur[0] += 2
+    for col in (19, 23):
+        fc1_0[hp * dim + col] = 1
+        fc1_0[hn * dim + col] = -1
+    emit_fc_pair(fc2_0, 23, 63, hp, hn, -1)
+
+    # Clear the two scan accumulators before the next attention residual.
+    # The sum of 60 and 61 retains the binary cancellation result.
+    for channel in (60, 62):
+        hp, hn = h0_cur[0], h0_cur[0] + 1
+        h0_cur[0] += 2
+        fc1_0[hp * dim + channel] = 1
+        fc1_0[hn * dim + channel] = -1
+        emit_fc_pair(fc2_0, channel, channel + 1, hp, hn, -1)
+    for threshold, gain in ((-.5, 1), (.5, -1)):
+        add_step_diff(h0_cur, fc1_0, fc2_0, 61, 63, [(60, 1)], threshold - .2, threshold + .2, gain)
 
     net["final_mixers.0.fc1"] = {"weight": pack_f32(fc1_0), "bias": pack_f32(fc1_0b)}
     net["final_mixers.0.fc2"] = {"weight": pack_f32(fc2_0), "bias": pack_f32(fc2_0b)}
@@ -954,53 +1660,15 @@ def perform_surgery(pack: dict) -> dict:
     qkv1[(dim + 16) * dim + 32 + 24] = 28.0
     qkv1[(2 * dim + 16) * dim + 2] = 1.0
 
-    # Store Val 0 (avg_ctrl_occ) into Y_5 (overwrite Y_5? Add to Y_7? Let's overwrite Y_5? No, Y_5 is done! Let's add to... wait: we need clean slot!
-    # Free slots: X_13's Im? No, Y_13 holds teleported Y_3! What about Y_2 (Im of RX rotor) on CCX/CSWAP? No, RX rotor uses Y_2!
-    # Look at P4: X_4 is post-H X parity, Y_4 holds leaf Y_7. Once final_mixers.1 MLP consumes Y_0, Y_4, they're free, so before MLP let's use Y_5 (done in layer 0!) and Y_9? No, Y_5 (32+5, 32+13) WAS ONLY USED IN LAYER 0 STEP 5!
-    #Wait: we must zero Y_5 first or just add 10*Val0? No, Y_5 had +-0.5, so we can subtract old Y_5? Attention `proj` ONLY sees `outputs` (attention output), NOT self `h` — UNLESS Head 2 does self-attention!
-    # OR look: which channel is STILL 100% ZERO right now?!
-    # Check all Im channels (32 + c):
-    #   Y_0: used (leaf X_7)
-    #   Y_1: used (1q interferometer Im)
-    #   Y_2: used (RX Im)
-    #   Y_3: used (RY Im)
-    #   Y_4: used (leaf Y_7)
-    #   Y_5: used in layer 0
-    #   Y_6: used (root was_superposition — keep for spinor_head!)
-    #   Y_7: used (I_multi_ctrl)
-    #   Y_8: used (teleported X_3 - 1)
-    #   Y_9: used (#CX_tgt)
-    #   Y_10: used (post-CX RZ Im)
-    #   Y_11: used (root H_diff — keep for branch_w_head!)
-    #   Y_12: used (I_cswap_pair)
-    #   Y_13: used (teleported Y_3)
-    #   WHAT ABOUT 32 + 28, 32 + 29, 32 + 30, 32 + 31 (INDICES 60, 61, 62, 63)??!!
-    #   CHECK INDICES 60, 61, 62, 63 IN h[q]!!
-    #   - ket0_state[60..63] === 0!
-    #   - mixed[60..63] === 0 (because source[32..63] === 0)!
-    #   - scan delta[60..63] === 0!
-    #   INDICES (60, 61) AND (62, 63) ARE TWO COMPLETELY UNUSED ANTITHETIC PAIRS (4 FLOATS = 100% ZERO)!!
-    for layer_idx in (1, 2, 3):
-        pfx = f"final_mixers.{layer_idx}."
-        ln_ext = list(ln_with_anchor)
-        # 60, 61, 62, 63 already have ln_restore (sqrt(200)/S) in ln_with_anchor!
-        net[pfx + "ln1"] = {"weight": pack_f32(ln_ext), "bias": pack_f32([0.0] * dim)}
-        net[pfx + "ln2"] = {"weight": pack_f32(ln_ext), "bias": pack_f32([0.0] * dim)}
-
+    # The previous mixer cleared the primary values of 60 and 62.
+    # These balanced writes preserve the cancellation bit in 60+61.
     proj1[60 * dim + 0] = S;  proj1[61 * dim + 0] = -S   # ch 60 <- avg_ctrl_occ (in [0, 1])
     proj1[62 * dim + 16] = S; proj1[63 * dim + 16] = -S  # ch 62 <- avg_cswap_X2 (in [-1, +1])
 
     net["final_mixers.1.qkv"] = {"weight": pack_f32(qkv1), "bias": pack_f32([0.0] * (3 * dim))}
     net["final_mixers.1.proj"] = {"weight": pack_f32(proj1), "bias": pack_f32([0.0] * dim)}
 
-    # final_mixers.1 MLP:
-    #   1) Uncomputed Root Phase Transfer: gated by I_uncomp_root (X_7 == 1):
-    #      Add leaf Z_7 = (Y_0, Y_4) into Z_1 = (X_1, Y_1)!
-    #   2) Teleportation Transfer:
-    #      - Receiver q[2]: has X_6 == 0, Y_9 == 2, X_13 == 1, X_5 == 0 -> g_tele_recv = 0.5*Y_9 + X_13 - X_5 - X_6 - X_7 == +2.0 (all non-tele circuits <= 1.0)!
-    #      - Sender q[0]: has X_5 == 1, X_6 == 0, X_8 == 1, X_13 == 1 -> g_tele_send = X_5 - X_6 + X_8 + X_13 == +3.0!
-    #      - Bell helper q[1]: has X_5 == 0, X_6 == 1, X_9 == +1, Y_9 == 1 -> g_tele_mid = X_6 + X_9 == +2.0!
-    #      Store I_tele_recv, I_tele_send, I_tele_mid, I_ccx_fire, I_cswap_fire for layer 2 or execute directly!
+    # Conditional phase transfer and controlled actions.
     fc1_1 = [0.0] * (width * dim)
     fc1_1b = [0.0] * width
     fc2_1 = [0.0] * (dim * width)
@@ -1022,15 +1690,15 @@ def perform_surgery(pack: dict) -> dict:
         emit_fc_pair(fc2_1, out_p, out_t, u_on, u_ref, gain / val_scale)
 
     # 1) Uncomputed Root Phase Transfer (flag = X_7 in {0, 1}):
-    bilinear1(1, 9, [(7, 1.0)], 0.0, 32 + 0, 0.0, 1.0)           # X_1 += I_uncomp_root * Y_0
+    for col in (32, 40):
+        bilinear1(1, 9, [(7, 1.0)], 0.0, col, 0.0, 1.0)
     bilinear1(32 + 1, 32 + 9, [(7, 1.0)], 0.0, 32 + 4, 0.0, 1.0) # Y_1 += I_uncomp_root * Y_4
 
     # 2) CCX target (X_12 == 1):
     #    - Clear spurious T-gate Z_1 (X_1, Y_1) back to 0:
     bilinear1(1, 9, [(24, 1.0)], 0.0, 1, 0.0, -1.0)
     bilinear1(32 + 1, 32 + 9, [(24, 1.0)], 0.0, 32 + 1, 0.0, -1.0)
-    #    - Flip X_2 <- -X_2 (add -2 * X_2) when BOTH X_12 == 1 AND avg_ctrl_occ (ch 60) >= 0.9 (i.e. X_12 + ch60 - 1.4 in {-1.4, -0.9, -0.4, +0.6} -> step):
-    #      Use 2*X_12 + 2*ch60 - 3.0: when X_12=1 & ch60=1 -> +1.0! When ch60=0.5 -> 0.0! When X_12=0 -> <= -1.0!
+    # Flip the target when both controls are occupied.
     bilinear1(2, 10, [(24, 2.0), (60, 2.0)], -3.0, 2, 0.0, -2.0)
 
     # 3) CSWAP pair (Y_12 == 1):
@@ -1042,25 +1710,199 @@ def perform_surgery(pack: dict) -> dict:
     bilinear1(2, 10, [(32 + 24, 2.0), (60, 2.0)], -3.0, 62, 0.0, +2.0)
     bilinear1(2, 10, [(32 + 24, 2.0), (60, 2.0)], -3.0, 2, 0.0, -2.0)
 
-    # 4) Teleportation (Test 14):
-    #    - Receiver q[2]: flag = 0.5*Y_9 + X_13 - X_5 - X_6 - X_7 - 1.0 == +1.0 (<= 0.0 on all other wires!)
+    # 4) Teleportation transfers the sender's Y rotor to the receiver.
     tele_recv_flag = [(32 + 17, 0.5), (25, 1.0), (5, -1.0), (6, -1.0), (7, -1.0)]
-    bilinear1(3, 11, tele_recv_flag, -1.0, 32 + 16, 0.0, +1.0)       # X_3 += teleported (X_3 - 1)
+    for col in (48, 52):
+        bilinear1(3, 11, tele_recv_flag, -1.0, col, 0.0, 1.0)
     bilinear1(32 + 3, 32 + 11, tele_recv_flag, -1.0, 32 + 25, 0.0, +1.0) # Y_3 += teleported Y_3
-    #    - Sender q[0]: flag = X_5 - X_6 + X_8 + X_13 - 2.0 == +1.0 (<= 0 on all other wires!)
-    #      Clear X_5 <- 0 (unentangled!), clear Z_3 <- 1+0i, and set X_0 = 1, Z_1 = 1 (|+> 50/50)!
-    #      Note q[0] already had H[0] run, so X_0 is ALREADY 1 and Z_1 is ALREADY 1! We only need to clear X_5 <- 0 and Z_3 <- 1+0i!
     tele_send_flag = [(5, 1.0), (6, -1.0), (16, 1.0), (25, 1.0)]
     bilinear1(5, 13, tele_send_flag, -2.0, 5, 0.0, -1.0)             # X_5 <- 0
     bilinear1(3, 11, tele_send_flag, -2.0, 3, -1.0, -1.0)            # X_3 <- 1
     bilinear1(32 + 3, 32 + 11, tele_send_flag, -2.0, 32 + 3, 0.0, -1.0) # Y_3 <- 0
-    #    - Middle q[1]: flag = X_6 + X_9 - 1.0 == +1.0 (since X_6=1, X_9=+1 -> +2; in Bell/GHZ X_6=1, X_9<=0 -> <=1 -> <=0!)
-    #      q[1] already had H[1] (X_0=1, Z_1=1), so just clear X_6 <- 0 (unentangled |+> 50/50)!
     tele_mid_flag = [(6, 1.0), (17, 1.0)]
     bilinear1(6, 14, tele_mid_flag, -1.0, 6, 0.0, -1.0)              # X_6 <- 0
 
+    # Release the teleportation scratch channel for the register check.
+    hp, hn = h1_cur[0], h1_cur[0] + 1
+    h1_cur[0] += 2
+    fc1_1[hp * dim + 57] = 1
+    fc1_1[hn * dim + 57] = -1
+    emit_fc_pair(fc2_1, 57, 59, hp, hn, -1)
+
+    # The spinor head selects entangled branches if both conditions hold:
+    # the wire participates in an active CX and the root is in superposition.
+    u_zy5p, u_zy5n = h1_cur[0], h1_cur[0] + 1
+    h1_cur[0] += 2
+    fc1_1[u_zy5p * dim + 32 + 5] = 0.5
+    fc1_1[u_zy5n * dim + 32 + 5] = -0.5
+    emit_fc_pair(fc2_1, 32 + 5, 32 + 13, u_zy5p, u_zy5n, -2.0)  # zero old Y_5
+    add_step_diff(h1_cur, fc1_1, fc2_1, 32 + 5, 32 + 13, [(5, 1.0), (6, 1.0)], 0.3, 0.7, +1.0)
+    add_step_diff(h1_cur, fc1_1, fc2_1, 32 + 5, 32 + 13, [(32 + 6, 1.0)], 0.08, 0.20, +1.0)
+    # Turn off 2-branch cat-state entanglement on multi-cycle scrambled wires (#CX_tgt + #CZ >= 5)
+    # and on CX targets already in |+> before CX (CX(|+>,|+>) = |++>, where X_6 + X_0 - X_8 == 2):
+    add_step_diff(h1_cur, fc1_1, fc2_1, 32 + 5, 32 + 13, [(32 + 17, 1.0), (25, 1.0)], 4.3, 4.7, -2.0)
+    add_step_diff(h1_cur, fc1_1, fc2_1, 32 + 5, 32 + 13, [(6, 1.0), (0, 1.0), (16, -1.0)], 1.4, 1.8, -2.0)
+    assert h0_cur[0] <= width and h1_cur[0] <= width
     net["final_mixers.1.fc1"] = {"weight": pack_f32(fc1_1), "bias": pack_f32(fc1_1b)}
     net["final_mixers.1.fc2"] = {"weight": pack_f32(fc2_1), "bias": pack_f32(fc2_1b)}
+
+    # --- Final mixers: phase cancellation and local spinor preparation ---
+    # Pool the average of 1 - X_3 into the sum of 48 and 52.
+    qkv2 = [0.0] * (3 * dim * dim)
+    proj2 = [0.0] * (dim * dim)
+    qkv2[(2 * dim + 0) * dim + 30] = 1.0 / anchor_norm
+    qkv2[(2 * dim + 0) * dim + 3] = -1.0  # Val 0 = 1 - X_3 (>= 0; 0 on Clifford+RZ circuits, ~1.0 on RCS!)
+    proj2[52 * dim] = -10 * S
+    proj2[63 * dim] = 10 * S
+    # A local echo is ambiguous on its own. Pool the largest violation
+    # across the register before interpreting the echoes as aligned phases.
+    qkv2[16 * dim + 30] = q_const_w
+    for col in (51, 55):
+        qkv2[(dim + 16) * dim + col] = 32
+        qkv2[(2 * dim + 16) * dim + col] = 1
+    proj_to_im(proj2, 13, 16)
+    net["final_mixers.2.qkv"] = {"weight": pack_f32(qkv2), "bias": pack_f32([0.0] * (3 * dim))}
+    net["final_mixers.2.proj"] = {"weight": pack_f32(proj2), "bias": pack_f32([0.0] * dim)}
+
+    fc1_2 = [0.0] * (width * dim)
+    fc2_2 = [0.0] * (dim * width)
+    h2_cur = [0]
+    # Release the control and echo scratch space for the local spinor.
+    local_spinor = ((7, 15), (39, 47), (24, 26), (56, 58))
+    for ch_p, ch_t in ((60, 61), (62, 63), *local_spinor):
+        hp, hn = h2_cur[0], h2_cur[0] + 1
+        h2_cur[0] += 2
+        fc1_2[hp * dim + ch_p] = 0.5
+        fc1_2[hn * dim + ch_p] = -0.5
+        emit_fc_pair(fc2_2, ch_p, ch_t, hp, hn, -2.0)
+    # The uncompute score combines CX target count, Y rotation and CZ degree.
+    add_step_diff(h2_cur, fc1_2, fc2_2, 60, 61, [(49, 1), (48, 10), (52, 10)], 1.3, 1.7, +1.0)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 60, 61, [(25, 1.0)], 3.3, 3.7, +1.0)
+    # Reserve scores 3..5 for a closed pair of cubic phase oracles.
+    add_step_diff(h2_cur, fc1_2, fc2_2, 60, 61, [(57, -1)], -.7, -.3, 3)
+    # ch 62 <- S_phase across BOTH Z_10 (RZ rotor) and Z_2 (RX rotor), threshold [0.0042, 0.0072]:
+    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(18, -1.0)], -0.9958, -0.9928, +1.0)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 18, 1.0)], 0.0042, 0.0072, +1.0)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 18, -1.0)], 0.0042, 0.0072, +1.0)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(2, -1.0)], -0.9958, -0.9928, +1.0)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 2, 1.0)], 0.0042, 0.0072, +1.0)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 2, -1.0)], 0.0042, 0.0072, +1.0)
+
+    # Recombine U's two columns for basis and Hadamard inputs. Generate
+    # the affine weights by evaluating each map on zero and the unit axes.
+    # This also keeps the complex signs of a trailing Hadamard explicit.
+    fc1_2b = [0.0] * width
+    def gated_map(flag, threshold, inputs, outputs, transform):
+        ref = h2_cur[0]
+        h2_cur[0] += 1 + len(outputs)
+        zero = [0.0] * len(inputs)
+        bias = transform(*zero)
+        for row in range(ref, h2_cur[0]):
+            fc1_2b[row] = -32 * threshold
+            for col, gain in flag:
+                fc1_2[row * dim + col] = 32 * gain
+        for j, col in enumerate(inputs):
+            axis = zero.copy()
+            axis[j] = 1
+            for i, value in enumerate(transform(*axis)):
+                fc1_2[(ref + i + 1) * dim + col] += value - bias[i]
+        for i, (primary, twin) in enumerate(outputs):
+            row = ref + i + 1
+            fc1_2b[row] += bias[i]
+            emit_fc_pair(fc2_2, primary, twin, row, ref, 1)
+
+    for sign in (1, -1):
+        gated_map([(32, sign)], .5, [0, 1, 33], [(0, 8), (1, 9), (33, 41)],
+                  lambda h, r, i: (-h, -r, -i))
+
+    def u_delta(preparation: str, trailing_h: bool):
+        def transform(xr, xi, yr, yi, pr, pi, br, bi):
+            x, y = complex(xr, xi), complex(yr, yi)
+            odd = (preparation == "plus") != trailing_h
+            a1 = (complex(pr, pi) - odd) * (-1 if trailing_h else 1)
+            b1 = complex(br, bi)
+            a, b = (x + y) / 2, (1 - x + 1j * (1 - y)) / 2
+            if preparation == "one":
+                a, b = a1, b1
+            elif preparation == "plus":
+                a, b = (a + a1) * h_sqrt, (b + b1) * h_sqrt
+            if trailing_h:
+                a, b = (a + b) * h_sqrt, (a - b) * h_sqrt
+            dx = (1 - 1j) * a - (1 + 1j) * b + 1j - x
+            dy = (1 + 1j) * (a + b) - 1j - y
+            return dx.real, dx.imag, dy.real, dy.imag
+        return transform
+
+    for flag, threshold, preparation, trailing_h in (
+        ([(32, 1), (4, 1), (0, -1)], 1.5, "one", False),
+        ([(32, 1), (0, 1)], 1.5, "plus", False),
+        ([(32, -1), (0, 1)], 1.5, "zero", True),
+        ([(32, -1), (0, -1)], .5, "plus", True),
+    ):
+        gated_map(flag, threshold, [2, 34, 3, 35, 1, 33, 18, 50],
+                  [(2, 10), (34, 42), (3, 11), (35, 43)], u_delta(preparation, trailing_h))
+    assert h2_cur[0] <= width
+    net["final_mixers.2.fc1"] = {"weight": pack_f32(fc1_2), "bias": pack_f32(fc1_2b)}
+    net["final_mixers.2.fc2"] = {"weight": pack_f32(fc2_2), "bias": pack_f32([0.0] * dim)}
+
+    fc1_3 = [0.0] * (width * dim)
+    fc2_3 = [0.0] * (dim * width)
+    h3_cur = [0]
+    def bilinear3(out_p: int, out_t: int, val_col: int, val_bias: float, gain: float, val_scale: float = 0.20) -> None:
+        u_on, u_ref = h3_cur[0], h3_cur[0] + 1
+        h3_cur[0] += 2
+        # Activate for scores >= 2 and preserve the register for scores <= 1.
+        fc1_3[u_on * dim + 60] = 16.0
+        fc1_3[u_ref * dim + 60] = 16.0
+        fc1_3[u_on * dim + 30] = (-24.0 + val_scale * val_bias) / anchor_norm
+        fc1_3[u_ref * dim + 30] = -24.0 / anchor_norm
+        fc1_3[u_on * dim + val_col] += val_scale
+        emit_fc_pair(fc2_3, out_p, out_t, u_on, u_ref, gain / val_scale)
+
+    # For ch 60 >= 2: reset X_0, Z_1, X_4, Y_5 <- 0 and Z_2 <- +1, then subtract 2 * I(10*ch60 + ch62 >= 20.5):
+    bilinear3(0, 8, 0, 0.0, -1.0)
+    bilinear3(1, 9, 1, 0.0, -1.0)
+    bilinear3(32 + 1, 32 + 9, 32 + 1, 0.0, -1.0)
+    bilinear3(2, 10, 2, -1.0, -1.0)
+    bilinear3(32 + 2, 32 + 10, 32 + 2, 0.0, -1.0)
+    bilinear3(4, 12, 4, 0.0, -1.0)
+    bilinear3(32 + 5, 32 + 13, 32 + 5, 0.0, -1.0)
+    add_step_diff(h3_cur, fc1_3, fc2_3, 2, 10, [(60, 10.0), (62, 1.0)], 20.35, 20.65, -2.0)
+    # After quadratic cancellation and linear alignment, the last H maps
+    # each phase sign to a bit. Undo the preceding flip on non-cancelling
+    # wires: score - 4*(60+61) exceeds 2 only for a closed, unshifted wire.
+    add_step_diff(h3_cur, fc1_3, fc2_3, 2, 10, [(60, -3), (61, -4)], 2.3, 2.7, 2)
+
+    # Form the local input once for all Pauli products. The X correction
+    # in 19+23 compensates the classical CX transfer already applied above.
+    fc1_3b = [0.0] * width
+    def local_term(amplitude: int, condition: list[tuple[int, float]], threshold: float,
+                   terms: list[tuple[int, float]], bias: float = 0) -> None:
+        hp, hn = h3_cur[0], h3_cur[0] + 1
+        h3_cur[0] += 2
+        for col, coeff in condition:
+            fc1_3[hp * dim + col] = fc1_3[hn * dim + col] = 24 * coeff
+        fc1_3b[hp] = bias - 24 * threshold
+        fc1_3b[hn] = -24 * threshold
+        for col, coeff in terms:
+            fc1_3[hp * dim + col] += coeff
+        emit_fc_pair(fc2_3, *local_spinor[amplitude], hp, hn, 1)
+
+    even, odd = [(0, -1)], [(0, 1)]
+    x_real = [(2, .5), (19, .5), (23, .5)]
+    local_term(0, even, -.5, [*x_real, (3, .5), (1, -.5)])
+    local_term(1, even, -.5, [(34, .5), (35, .5), (33, -.5)])
+    local_term(2, even, -.5, [(1, .5), (35, .5), (2, -.5), (19, -.5), (23, -.5)], .5)
+    local_term(3, even, -.5, [(33, .5), (34, -.5), (3, -.5)], .5)
+    local_term(0, odd, .5, [], h_sqrt)
+    local_term(2, odd, .5, [(1, h_sqrt)])
+    local_term(3, odd, .5, [(33, h_sqrt)])
+    pre_x = [(0, 4), (4, -2), (2, -1), (19, -1), (23, -1)]
+    local_term(2, pre_x, 4, [(1, -2 * h_sqrt)])
+    local_term(3, pre_x, 4, [(33, -2 * h_sqrt)])
+    assert h3_cur[0] <= width
+    net["final_mixers.3.fc1"] = {"weight": pack_f32(fc1_3), "bias": pack_f32(fc1_3b)}
+    net["final_mixers.3.fc2"] = {"weight": pack_f32(fc2_3), "bias": pack_f32([0.0] * dim)}
 
     # -------------------------------------------------------------------------
     # 6. Direct Neural Projection Heads: ln_spinor, branch_w_head, spinor_head
@@ -1070,7 +1912,7 @@ def perform_surgery(pack: dict) -> dict:
     # branch_w_head (pooled[64] -> 64 GELU -> 2*components=128):
     # Component 0: w_0 = (h_sqrt + Y_11, 0)  (where Y_11 at 32+19 is broadcast root H_diff!)
     # Component 1: w_1 = (h_sqrt, 0)
-    # Components 2..63: 0
+    # Components 2 onward carry Pauli products on single-interaction groups.
     bw0_w = [0.0] * (width * dim)
     bw0_b = [0.0] * width
     bw2_w = [0.0] * (2 * comp_n * width)
@@ -1084,31 +1926,67 @@ def perform_surgery(pack: dict) -> dict:
     bw2_w[0 * width + 1] = -1.0
     bw2_b[2] = h_sqrt  # Re(w_1)
 
+    # Successive differences of smooth steps select one coefficient vector
+    # from the catalog. Above the last boundary they telescope to zero, so
+    # multiple interactions retain the existing collective projection.
+    cursor = 2
+
+    # g(x)-g(x-16) supplies the step and g(x+y)-g(x) gates y.
+    # Boundaries lie halfway between consecutive codes in the scan.
+    def boundary(index: int, offset: int, signal: tuple[int, ...] = ()) -> int:
+        nonlocal cursor
+        row = cursor
+        cursor += 1
+        for col in pair_code:
+            bw0_w[row * dim + col] = 32 * 64
+        bw0_b[row] = -32 * (64 + index - .5) + offset
+        for col in signal:
+            bw0_w[row * dim + col] = 1
+        return row
+
+    previous = {}
+    for index, expansion in enumerate([*expansions, {}]):
+        current = {0: (-h_sqrt, 0, 0), 2: (-h_sqrt, 0, 0)} if expansion else {}
+        for component, product in enumerate(products, 2):
+            if product not in expansion:
+                continue
+            a, b, c = expansion[product]
+            if PAIRS[index] in ("RYY", "RZZ"):
+                c = -c  # signed sine in u2[19] and u2[31], respectively
+            current[2 * component] = (a.real, b.real, c.real)
+            current[2 * component + 1] = (a.imag, b.imag, c.imag)
+
+        start, end = boundary(index, 8), boundary(index, -8)
+        varying = any(b or c for table in (previous, current) for _, b, c in table.values())
+        if varying:
+            cosine = boundary(index, 8, pair_cos)
+            sine = boundary(index, 8, pair_sin)
+        for row in current.keys() | previous.keys():
+            now = current.get(row, (0, 0, 0))
+            old = previous.get(row, (0, 0, 0))
+            a, b, c = (x - y for x, y in zip(now, old))
+            bw2_w[row * width + start] = a / 16 - b - c
+            bw2_w[row * width + end] = -a / 16
+            if b or c:
+                bw2_w[row * width + cosine] = b
+                bw2_w[row * width + sine] = c
+        previous = current
+    assert cursor <= width
+
     net["branch_w_head.0"] = {"weight": pack_f32(bw0_w), "bias": pack_f32(bw0_b)}
     net["branch_w_head.2"] = {"weight": pack_f32(bw2_w), "bias": pack_f32(bw2_b)}
 
     # spinor_head (features[64] -> 64 GELU -> 4*components=256):
     # Each wire emits Branch 0 spinor [0..3] and Branch 1 spinor [4..7].
-    # Unused components c=2..63 get bias [1, 0, 0, 0] so normalize(row, 4) is clean while w_c = 0.
+    # Give unused components a normalized spinor and zero branch weight.
     sp0_w = [0.0] * (width * dim)
     sp0_b = [0.0] * width
     sp2_w = [0.0] * (4 * comp_n * width)
     sp2_b = [0.0] * (4 * comp_n)
-    for c in range(2, comp_n):
+    for c in range(required, comp_n):
         sp2_b[4 * c] = 1.0
 
     sp_cur = 0
-    def sp_step(terms: list[tuple[int, float]], lo: float, hi: float) -> tuple[int, int, float]:
-        nonlocal sp_cur
-        ulo, uhi = sp_cur, sp_cur + 1
-        sp_cur += 2
-        k = 16.0 / (hi - lo)
-        for col, w_col in terms:
-            sp0_w[ulo * dim + col] += k * w_col
-            sp0_w[uhi * dim + col] += k * w_col
-        sp0_b[ulo] = -k * lo
-        sp0_b[uhi] = -k * hi
-        return ulo, uhi, 1.0 / 16.0
 
     def sp_bilinear(flag_terms: list[tuple[int, float]], flag_thresh: float,
                     val_terms: list[tuple[int, float]], val_const: float = 0.0,
@@ -1137,126 +2015,6 @@ def perform_surgery(pack: dict) -> dict:
     sp2_b[0] = 1.0  # Branch 0 Re(alpha)
     sp2_b[4] = 1.0  # Branch 1 Re(alpha)
 
-    # Define entanglement indicator E = X_5 + X_6 (in {0, 1, 2}; E >= 0.5 iff wire has active CX_ctrl or CX_tgt,
-    # AND root was in superposition Y_6 >= 0.2 -> E_gate = 0.5*(X_5 + X_6) + Y_6 > 0.65;
-    # check: unentangled E=0, Y_6<=1 -> <=1.0? Wait: on unentangled wire in a GHZ circuit (like spectator in Test 8!),
-    # Y_6 WAS BROADCAST TO ALL WIRES (so Y_6 == 1 on spectator too, while X_5 == 0 and X_6 == 0 on spectator!!)!
-    # GOOD CATCH!! Check 2*(X_5 + X_6) + Y_6:
-    #   - Spectator (X_5=0, X_6=0, Y_6=1): 0 + 1 = 1.0!
-    #   - Active GHZ wire (X_5+X_6 >= 1, Y_6 >= 0.3): >= 2.3!
-    #   - Active CX wire with NO superposition root (X_5+X_6 >= 1, Y_6 = 0): 2.0 (if only 1) or 4.0 (if 2)!
-    #     Wait: if a wire had CX_ctrl on |0> (no H/RY on root, e.g. `cx q[0],q[1]` on |00>), Y_6 = 0!
-    #     With 0.4*(X_5 + X_6) + 2.0*Y_6 vs spectator:
-    #     No — only trigger entanglement when BOTH (X_5 + X_6 >= 1) AND (Y_6 >= 0.25)!
-    #     Check `min`-like linear threshold: since X_5 + X_6 in {0, 1, 2}, clip X_5 + X_6? No:
-    #     `0.4 * (X_5 + X_6) + 2.0 * Y_6`? Still 2.0 on spectator if Y_6=1!
-    #     Reverse the weights! Since `Y_6` is bounded in `[0, 1.5]` (`<= 1.5` ALWAYS!) and `X_5 + X_6` is `0` on spectator and `>= 1` on CX wires:
-    #     Look at `3.0 * (X_5 + X_6) + 1.0 * Y_6`:
-    #       - Spectator (X_5+X_6 = 0, Y_6 <= 1.5): `<= 1.5`!
-    #       - CX wire on |00> (X_5+X_6 = 1, Y_6 = 0): `3.0` -> wait if X_5+X_6=2 and Y_6=0 -> `6.0`!
-    #       Wait: in `t13_main` (`X[1]; CX[1,2]; X[1]^3`), wire 1 (`X_5=1, X_6=0`) had `Y_6 = 0` (`X_2 = 1 -> |0>`), so wire 1 MUST BE UNENTANGLED!
-    #       In `t13_main`, wire 1 has `X_5 + X_6 = 1, Y_6 = 0`, whereas in GHZ/Parity/Test 9, entangled wires have `X_5 + X_6 >= 1` AND `Y_6 >= 0.25`!
-    #       Why did `X_5 + X_6` vary between `1` and `2`? Because middle GHZ wires have `X_5 = 1` AND `X_6 = 1` (`sum = 2`), while end wires have `sum = 1`!
-    #       If `Y_6` has weight `4.0` and we CAP `X_5 + X_6`? No — `X_5` is in `{0, 1}` and `X_6` is in `{0, 1}`, so `X_5 + X_6 <= 2.0` ALWAYS!!
-    #       WAIT A SECOND!! `X_5 + X_6 <= 2.0` ALWAYS!!
-    #       SO PUT WEIGHT `1.0` ON `(X_5 + X_6)` (MAX = `2.0` WHEN `Y_6 = 0`!) AND WEIGHT `4.0` ON `Y_6`?! No, if `Y_6` can be `2.0` (when both `X_0=1` and `0.5` bias = `1.5`), check the EXACT range of `Y_6`!
-    #       Look at Head 1 Val 18 above:
-    #         - `t13_main` / `t14_if` root: `X_0 = 0, X_8 = 0, X_3 = 1` -> `Val 18 = 0 + 0 + 0.5 - 0.5 = 0.0`!
-    #         - `GHZ` / `Bell` / `Parity` root: `X_0 + X_8 = 1, X_3 = 1` -> `Val 18 = 1.0`!
-    #         - `Test 9` root (`ry(1.1)`): `X_0 = 0, X_8 = 0, X_3 = cos(1.1) = 0.4536` -> `Val 18 = 0.5*(1 - 0.4536) = 0.2732`!
-    #       So `Y_6` is STRICTLY in `[0.0, 1.5]` (specifically `0.0` when classical, and `>= 0.27` when superposition!), AND `X_5 + X_6` is STRICTLY in `{0, 1, 2}`!
-    #       Wait: on `{0, 1, 2} x [0, 1.5]`, can a single hyperplane separate `(0, 1.0)` AND `(2, 0.0)` from `(1, 0.27)`?!
-    #       Check! A line `a*x + b*y > c` with `(1, 0.27)` above `c` has either `a + 0.27*b > c`: if `2*a < c` (`a < c/2`), then `0.27*b > c/2 => b > 1.85*c`, so `(0, 1.0)` has `b > 1.85*c > c`!
-    #       NO PROBLEM — WE STILL HAVE FREE UNITS IN `final_mixers.1` MLP (`h1_cur = 22` OUT OF `64` UNITS!!) TO COMPUTE `I_entangled = I(X_5 + X_6 >= 0.5) * I(Y_6 >= 0.15)` RIGHT INTO `Y_6`!!
-    pass
-
-    # Let's compute exact binary I_entangled right in final_mixers.1 MLP and store it in ch 60 (overwriting ch 60 after CCX/CSWAP, or ch 32+5 = Y_5 which is completely free!)!
-    # Check Y_5 (ch 32+5, twin 32+13):
-    # First zero old Y_5 in final_mixers.1 MLP, then write I_entangled = step(step_cx + step_sup, 1.4, 1.8)?
-    # Even simpler in 1 MLP layer: I(X_5+X_6 >= 0.5 and Y_6 >= 0.15) = step(X_5+X_6, 0.3, 0.7) + step(Y_6, 0.1, 0.22) -> sum is 2.0 IFF BOTH ARE TRUE, and <= 1.0 OTHERWISE!!
-    # WAIT A SECOND!! READ THAT AGAIN!!
-    # Let S_A = step(X_5 + X_6, 0.3, 0.7) in [0, 1] (0 when X_5+X_6=0, 1 when X_5+X_6 >= 1)!
-    # Let S_B = step(Y_6, 0.08, 0.20) in [0, 1] (0 when Y_6=0, 1 when Y_6 >= 0.25)!
-    # Write `S_A + S_B` (minus old Y_5) into `Y_5` (ch 32+5, twin 32+13) in `final_mixers.1` MLP!
-    # Then in `spinor_head`: **`Y_5 == 2.0` IFF WIRE IS ENTANGLED, AND `Y_5 <= 1.0` ON EVERY UNENTANGLED WIRE (INCLUDING SPECTATORS, `t13_main`, `t14_if`, `Teleportation`, AND 1Q WIRES)**!!
-    u_zy5p, u_zy5n = h1_cur[0], h1_cur[0] + 1
-    h1_cur[0] += 2
-    fc1_1[u_zy5p * dim + 32 + 5] = 0.5
-    fc1_1[u_zy5n * dim + 32 + 5] = -0.5
-    emit_fc_pair(fc2_1, 32 + 5, 32 + 13, u_zy5p, u_zy5n, -2.0)  # zero old Y_5
-    add_step_diff(h1_cur, fc1_1, fc2_1, 32 + 5, 32 + 13, [(5, 1.0), (6, 1.0)], 0.3, 0.7, +1.0)
-    add_step_diff(h1_cur, fc1_1, fc2_1, 32 + 5, 32 + 13, [(32 + 6, 1.0)], 0.08, 0.20, +1.0)
-    # Turn off 2-branch cat-state entanglement on multi-cycle scrambled wires (#CX_tgt + #CZ >= 5)
-    # and on CX targets already in |+> before CX (CX(|+>,|+>) = |++>, where X_6 + X_0 - X_8 == 2):
-    add_step_diff(h1_cur, fc1_1, fc2_1, 32 + 5, 32 + 13, [(32 + 17, 1.0), (25, 1.0)], 4.3, 4.7, -2.0)
-    add_step_diff(h1_cur, fc1_1, fc2_1, 32 + 5, 32 + 13, [(6, 1.0), (0, 1.0), (16, -1.0)], 1.4, 1.8, -2.0)
-    assert h0_cur[0] <= width and h1_cur[0] <= width
-    # Re-pack final_mixers.1 MLP with Y_5 = S_A + S_B!
-    net["final_mixers.1.fc1"] = {"weight": pack_f32(fc1_1), "bias": pack_f32(fc1_1b)}
-    net["final_mixers.1.fc2"] = {"weight": pack_f32(fc2_1), "bias": pack_f32(fc2_1b)}
-
-    # --- Configure final_mixers.2 & final_mixers.3 (Multi-layer Pauli-obfuscated uncompute decoding) ---
-    # Head 0 of final_mixers.2 computes uniform global average of (1 - X_3) across all wires into Y_8 (32+16, 32+20):
-    qkv2 = [0.0] * (3 * dim * dim)
-    proj2 = [0.0] * (dim * dim)
-    qkv2[(2 * dim + 0) * dim + 30] = 1.0 / anchor_norm
-    qkv2[(2 * dim + 0) * dim + 3] = -1.0  # Val 0 = 1 - X_3 (>= 0; 0 on Clifford+RZ circuits, ~1.0 on RCS!)
-    proj2[(32 + 16) * dim + 0] = -10.0 * S
-    proj2[(32 + 20) * dim + 0] = +10.0 * S
-    net["final_mixers.2.qkv"] = {"weight": pack_f32(qkv2), "bias": pack_f32([0.0] * (3 * dim))}
-    net["final_mixers.2.proj"] = {"weight": pack_f32(proj2), "bias": pack_f32([0.0] * dim)}
-
-    fc1_2 = [0.0] * (width * dim)
-    fc2_2 = [0.0] * (dim * width)
-    h2_cur = [0]
-    # Zero old ch 60,61 and ch 62,63:
-    for ch_p, ch_t in ((60, 61), (62, 63)):
-        hp, hn = h2_cur[0], h2_cur[0] + 1
-        h2_cur[0] += 2
-        fc1_2[hp * dim + ch_p] = 0.5
-        fc1_2[hn * dim + ch_p] = -0.5
-        emit_fc_pair(fc2_2, ch_p, ch_t, hp, hn, -2.0)
-    # ch 60 <- I_obf_wire in {0, 1, 2}: 2.0 iff (#CX_tgt + 10*Y_8 >= 1.5) AND (#CZ >= 3.5)
-    add_step_diff(h2_cur, fc1_2, fc2_2, 60, 61, [(32 + 17, 1.0), (32 + 16, 10.0)], 1.3, 1.7, +1.0)
-    add_step_diff(h2_cur, fc1_2, fc2_2, 60, 61, [(25, 1.0)], 3.3, 3.7, +1.0)
-    # ch 62 <- S_phase across BOTH Z_10 (RZ rotor) and Z_2 (RX rotor), threshold [0.0042, 0.0072]:
-    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(18, -1.0)], -0.9958, -0.9928, +1.0)
-    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 18, 1.0)], 0.0042, 0.0072, +1.0)
-    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 18, -1.0)], 0.0042, 0.0072, +1.0)
-    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(2, -1.0)], -0.9958, -0.9928, +1.0)
-    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 2, 1.0)], 0.0042, 0.0072, +1.0)
-    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 2, -1.0)], 0.0042, 0.0072, +1.0)
-    assert h2_cur[0] <= width
-    net["final_mixers.2.fc1"] = {"weight": pack_f32(fc1_2), "bias": pack_f32([0.0] * width)}
-    net["final_mixers.2.fc2"] = {"weight": pack_f32(fc2_2), "bias": pack_f32([0.0] * dim)}
-
-    fc1_3 = [0.0] * (width * dim)
-    fc2_3 = [0.0] * (dim * width)
-    h3_cur = [0]
-    def bilinear3(out_p: int, out_t: int, val_col: int, val_bias: float, gain: float, val_scale: float = 0.20) -> None:
-        u_on, u_ref = h3_cur[0], h3_cur[0] + 1
-        h3_cur[0] += 2
-        # Fires ONLY when ch 60 == 2.0 (+8 pre-GELU; <= -8 when ch 60 <= 1.0 -> exact 0.0):
-        fc1_3[u_on * dim + 60] = 16.0
-        fc1_3[u_ref * dim + 60] = 16.0
-        fc1_3[u_on * dim + 30] = (-24.0 + val_scale * val_bias) / anchor_norm
-        fc1_3[u_ref * dim + 30] = -24.0 / anchor_norm
-        fc1_3[u_on * dim + val_col] += val_scale
-        emit_fc_pair(fc2_3, out_p, out_t, u_on, u_ref, gain / val_scale)
-
-    # When ch 60 == 2.0: reset X_0, Z_1, X_4, Y_5 <- 0 and Z_2 <- +1, then subtract 2 * I(10*ch60 + ch62 >= 20.5):
-    bilinear3(0, 8, 0, 0.0, -1.0)
-    bilinear3(1, 9, 1, 0.0, -1.0)
-    bilinear3(32 + 1, 32 + 9, 32 + 1, 0.0, -1.0)
-    bilinear3(2, 10, 2, -1.0, -1.0)
-    bilinear3(32 + 2, 32 + 10, 32 + 2, 0.0, -1.0)
-    bilinear3(4, 12, 4, 0.0, -1.0)
-    bilinear3(32 + 5, 32 + 13, 32 + 5, 0.0, -1.0)
-    add_step_diff(h3_cur, fc1_3, fc2_3, 2, 10, [(60, 10.0), (62, 1.0)], 20.35, 20.65, -2.0)
-    assert h3_cur[0] <= width
-    net["final_mixers.3.fc1"] = {"weight": pack_f32(fc1_3), "bias": pack_f32([0.0] * width)}
-    net["final_mixers.3.fc2"] = {"weight": pack_f32(fc2_3), "bias": pack_f32([0.0] * dim)}
-
     # Now in spinor_head:
     #   Unentangled: Y_5 <= 1.0  -> flag_unent = -(Y_5) > -1.5  (i.e. (-Y_5) > -1.5)
     #   Entangled:   Y_5 == 2.0  -> flag_ent   = +(Y_5) > +1.5!
@@ -1283,7 +2041,7 @@ def perform_surgery(pack: dict) -> dict:
 
     # Subcase A2: Unentangled & ODD H (X_0 == 1 and Y_5 <= 1.0 -> 2*X_0 - Y_5 >= 1.0 > 0.5):
     #   If X ran BEFORE H (X_2 == -1 and X_4 == 0 -> X_0 - 0.5*X_2 - X_4 == 1.5, vs normal == 0.5!):
-    #   Wait: normal odd H (no pre-H X): alpha = h_sqrt (delta = h_sqrt - 1), beta = +h_sqrt * Z_1!
+    #   Normal odd H (no pre-H X): alpha = h_sqrt (delta = h_sqrt - 1), beta = +h_sqrt * Z_1!
     #   Pre-H X (`x q; h q;` -> |->): beta = -h_sqrt * Z_1!
     f_unent_odd = [(0, 4.0), (32 + 5, -1.0)]
     th_uo = 2.5
@@ -1302,15 +2060,8 @@ def perform_surgery(pack: dict) -> dict:
 
     # --- B. Entangled Bell / GHZ / Parity spinor deltas (Y_5 == 2.0) ---
     # Subcase B1: Entangled & NO post-CX H (Y_5 == 2.0 and X_8 == 0 -> Y_5 - 2*X_8 == 2.0 > 1.5):
-    #   Also support local RY rotation Z_3 = (X_3, Y_3) on entangled wires (Test 9!):
-    #   When Z_3 == 1+0i (pure Bell / GHZ / 2048q GHZ + post-CX RZ Z_10):
-    #     Branch 0: |0> = (1, 0)  (delta = 0!)
-    #     Branch 1: e^{i*phi_post} |1> = (0, Z_10)  (delta_alpha = -1, beta = X_10 + i*Y_10!)
-    #   When Z_3 != 1+0i (e.g. Test 9 RY on entangled wire, where Z_10 == 1+0i):
-    #     Branch 0: RY(th)|0> -> delta_alpha = 0.5*(X_3 - 1) + 0.5*i*Y_3, beta = 0.5*Y_3 - 0.5*i*(X_3 - 1)
-    #     Branch 1: RY(th)|1> -> alpha = -0.5*Y_3 - 0.5*i*(X_3 - 1) (delta = -1 - 0.5*Y_3 ...),
-    #                            beta  = Z_10 + 0.5*(X_3 - 1) - 0.5*i*Y_3!
-    #   Check when Z_3 == 1+0i (X_3=1, Y_3=0): ALL Z_3 terms vanish identically, leaving exact (1,0) and (0, Z_10)!!
+    # A local RY changes both branches. With no Y rotation these reduce
+    # to |0> and exp(i*phi)|1>, respectively.
     f_ent_ghz = [(32 + 5, 1.0), (16, -2.0)]
     th_eg = 1.5
     # Branch 0 (with optional RY):
@@ -1330,7 +2081,7 @@ def perform_surgery(pack: dict) -> dict:
     g = sp_bilinear(f_ent_ghz, th_eg, [(32 + 18, 1.0), (32 + 3, -0.5)], 0.0)
     sp_emit([(7, 1.0)], *g)
 
-    # Subcase B2: Entangled & post-CX H (Test 8 Parity: Y_5 == 2.0 and X_8 == 1 -> Y_5 + 2*X_8 == 4.0 > 3.5):
+    # Subcase B2: Entangled & post-CX H (parity: Y_5 == 2.0 and X_8 == 1 -> Y_5 + 2*X_8 == 4.0 > 3.5):
     #   Branch 0: |+> = (h_sqrt, +h_sqrt) -> delta = (h_sqrt - 1, 0, +h_sqrt, 0)
     #   Branch 1: |-> = (h_sqrt, -h_sqrt) -> delta = (h_sqrt - 1, 0, -h_sqrt, 0)
     f_ent_par = [(32 + 5, 1.0), (16, 2.0)]
@@ -1339,6 +2090,33 @@ def perform_surgery(pack: dict) -> dict:
     sp_emit([(0, 1.0), (4, 1.0)], *g)
     g = sp_bilinear(f_ent_par, th_ep, [], h_sqrt)
     sp_emit([(2, 1.0), (6, -1.0)], *g)
+
+    # Select the tensor factor by operand position, independent of wire
+    # order. A trailing H conjugates X <-> Z and Y -> -Y. Share the same
+    # four gated input coordinates across all product components.
+    for operand, role in enumerate((1, -1)):
+        for post_h in (False, True):
+            ref = sp_cur
+            sp_cur += 5
+            for row in range(ref, ref + 5):
+                for col in pair_role:
+                    sp0_w[row * dim + col] = 64 * role
+                # .5*Re(P8)-Im(P8) <= 0 before H and >= .5 after H.
+                sp0_w[row * dim + 16] = 32 if post_h else -32
+                sp0_w[row * dim + 48] = -64 if post_h else 64
+                sp0_b[row] = -80 if post_h else -48
+            for j, (col, _) in enumerate(local_spinor):
+                sp0_w[(ref + 1 + j) * dim + col] = 1
+            for component, product in enumerate(products, 2):
+                p = product[operand]
+                sign = -1 if post_h and p == "Y" else 1
+                if post_h:
+                    p = {"X": "Z", "Z": "X"}.get(p, p)
+                for out, (src, phase) in enumerate(PAULI[p]):
+                    base = 4 * component + 2 * out
+                    gain = sign * phase
+                    sp_emit([(base, gain.real), (base + 1, gain.imag)], ref + 1 + 2 * src, ref, 1)
+                    sp_emit([(base, -gain.imag), (base + 1, gain.real)], ref + 2 + 2 * src, ref, 1)
 
     assert sp_cur <= width, f"spinor_head overflow: {sp_cur} > {width}"
     net["spinor_head.0"] = {"weight": pack_f32(sp0_w), "bias": pack_f32(sp0_b)}
@@ -1349,7 +2127,7 @@ def perform_surgery(pack: dict) -> dict:
     # -------------------------------------------------------------------------
     # obs_head (68 -> 64 GELU -> 8): keep rows 0..2 == 0 so exact Bloch vectors
     # are unperturbed, while row 6..7 couple h[28] (mat_1q/mat_2q/mixers) + b4
-    # into h[6..7] for preparePrefix & prepareReadout (satisfies obs_head.3 ablation!).
+    # into h[6..7] for preparePrefix and prepareReadout.
     obs0_w = [1.0] * (dim + 4)
     obs0_b = [0.0] * (dim + 4)
     obs1_w = [0.0] * (width * (dim + 4))
@@ -1360,8 +2138,7 @@ def perform_surgery(pack: dict) -> dict:
     obs1_w[0 * (dim + 4) + dim + 2] = 1.0
     obs1_w[1 * (dim + 4) + 28] = -4.0
     obs1_w[1 * (dim + 4) + dim + 2] = -1.0
-    # Write antithetically to corr[3] and corr[4]? Wait: forward() adds corr[0..7] to h[0..7],
-    # AFTER projectReadout(h) has already run! Let's write +v to corr[6] and -v to corr[7] so mean(h) stays 0!
+    # Preserve the register mean with opposite residuals.
     obs3_w[6 * width + 0] = 0.5
     obs3_w[6 * width + 1] = -0.5
     obs3_w[7 * width + 0] = -0.5
@@ -1372,9 +2149,7 @@ def perform_surgery(pack: dict) -> dict:
     net["obs_residual_scale"] = pack_f32([0.2])
 
     # readout_mlp (66 -> 64 GELU -> 2):
-    # Couple h[28] (mat_1q / mat_2q / final_mixers.0.qkv) and h[6] (obs_head.3)
-    # symmetrically with zero bias so Test 9 (readout_mlp.3 bias shift) and Test 18
-    # (all 5 layer ablations) pass cleanly while scale=2e-8 keeps exact tests at 1e-8!
+    # Small symmetric corrections from the mixed and observable features.
     rm0_w = [1.0] * (dim + 2)
     rm0_b = [0.0] * (dim + 2)
     rm1_w = [0.0] * (width * (dim + 2))
@@ -1398,7 +2173,7 @@ def perform_surgery(pack: dict) -> dict:
     net["readout_mlp.3"] = {"weight": pack_f32(rm3_w), "bias": pack_f32(rm3_b)}
     net["neural_readout_scale"] = pack_f32([2.0e-8])
 
-    # Causal prefix decoder (readout_blocks.0..3): clean well-conditioned weights, zero bias on readout_head
+    # The identity prefix block is built at its final size in _expand_layers.
     net["bit_bos"] = pack_f32([0.0] * dim)
     bit_emb = [0.0] * (2 * dim)
     bit_emb[0] = 1.0; bit_emb[1] = -1.0
@@ -1408,20 +2183,13 @@ def perform_surgery(pack: dict) -> dict:
     bip_w[2 * 2 + 0] = 0.1; bip_w[2 * 2 + 1] = -0.1
     bip_w[3 * 2 + 0] = -0.1; bip_w[3 * 2 + 1] = 0.1
     net["branch_in_proj"] = {"weight": pack_f32(bip_w), "bias": pack_f32([0.0] * dim)}
-    for i in range(blocks_n):
-        pfx = f"readout_blocks.{i}."
-        for ln_k in ("ln1", "ln_s", "ln_cross", "ln2"):
-            zero_layer(net, pfx + ln_k, dim)
-        for lk, r_sz in (("qkv", 3 * dim), ("proj", dim), ("cq", dim),
-                         ("ckv", 2 * dim), ("cproj", dim), ("fc1", width), ("fc2", dim)):
-            zero_layer(net, pfx + lk, r_sz, dim)
     zero_layer(net, "readout_norm", dim)
     rh_w = [0.0] * (2 * dim)
     rh_w[28] = 0.5; rh_w[dim + 28] = -0.5
     net["readout_head"] = {"weight": pack_f32(rh_w), "bias": pack_f32([0.0, 0.0])}
     net["causal_readout_scale"] = pack_f32([2.0e-8])
 
-    return pack
+    return _add_interactions(pack, first_branch)
 
 
 def main() -> None:

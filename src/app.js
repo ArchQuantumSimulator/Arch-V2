@@ -404,7 +404,7 @@ function run(save = false) {
       if (!store("history",historyList)) toast("Storage full. This run is in session history only.");
     }
   };
-  worker.postMessage({program, pack:first ? active.pack : null, settings:{...settings,shots}});
+  worker.postMessage({program, pack:first ? active.pack : null, settings:{...settings,shots,maxRows:32}});
 }
 function runFull() {
   if (busy) {

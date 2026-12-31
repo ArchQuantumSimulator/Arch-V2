@@ -1,12 +1,12 @@
 // Circuit execution is independent of the UI and of the Python training project.
-function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", readout = "auto"}, onProgress,schedule) {
+function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", readout = "auto", maxRows = Infinity}, onProgress,schedule) {
   const started = performance.now();
   const {n} = program;
   const ops = program.ops;
-  // Full enumeration is used by the independent statevector benchmark.
-  // The app only ranks finished observations, never partial prefixes.
+  // Sampling returns every observation unless the caller requests a ranked
+  // subset. Full enumeration always includes zero-shot words in basis order.
   const enumerate = readout === "all";
-  const displayCount = 32;
+  const limited = !enumerate && maxRows < shots;
 
   // Circuit progress follows completed inference stages. The network
   // receives the complete lowered sequence once, independent of shots.
@@ -106,18 +106,25 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
       if (word < mostFrequent.bits) mostFrequent.bits = word;
     }
   }
-  // Each completed word is visited once with its entire shot count.
-  // Log probabilities preserve ordering below the floating-point range.
+  function rank(a,b,key) {
+    return b[key]-a[key] || (a.bits < b.bits ? -1 : a.bits > b.bits ? 1 : 0);
+  }
+  // Sort complete lists once. For a bounded display, keep just the best
+  // finished observations as they arrive from the sampling workers.
   function retain(list,row,key) {
+    if (!limited) {
+      list.push(row);
+      return;
+    }
     let lo = 0, hi = list.length;
     while (lo < hi) {
-      const mid = Math.floor((lo+hi)/2), other = list[mid];
-      if (other[key] > row[key] || (other[key] === row[key] && other.bits < row.bits)) lo = mid+1;
+      const mid = Math.floor((lo+hi)/2);
+      if (rank(list[mid],row,key) < 0) lo = mid+1;
       else hi = mid;
     }
-    if (lo < displayCount) {
+    if (lo < maxRows) {
       list.splice(lo,0,row);
-      if (list.length > displayCount) list.pop();
+      if (list.length > maxRows) list.pop();
     }
   }
   // Each split resolves one more bit for every shot sharing this prefix.
@@ -132,8 +139,7 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
       if (histogram) histogram.set(row.classical,(histogram.get(row.classical) || 0)+count);
       else observe(row.bits,count);
     }
-    if (enumerate) rows.push(row);
-    else if (count) retain(rows,row,"logP");
+    if (enumerate || count) retain(rows,row,"logP");
     completedShots += count;
     states = outcomes;
     if ((states & 255) === 0) report(done);
@@ -199,20 +205,28 @@ function simulate(model, program, {shots = 4096, seed = 42, mode = "learned", re
 
   function finish() {
     report(total,true);
-    begin("results",histogram?.size ?? rows.length);
-    if (enumerate) rows.sort((a,b) => a.bits < b.bits ? -1 : 1);
+    begin("results",rows.length);
     let measurements = null;
     if (histogram) {
       measurements = [];
       for (const [bits,count] of histogram) {
         observe(bits,count);
-        if (enumerate) measurements.push({bits,count});
-        else retain(measurements,{bits,count},"count");
-        if ((++done & 255) === 0) report(done);
+        retain(measurements,{bits,count},"count");
       }
     }
-    const otherShots = shots-rows.reduce((sum,row) => sum+row.count,0);
-    report(total,true);
+    if (enumerate) rows.sort((a,b) => a.bits < b.bits ? -1 : 1);
+    else if (!limited) {
+      rows.sort((a,b) => rank(a,b,"logP"));
+      measurements?.sort((a,b) => rank(a,b,"count"));
+    }
+    // Results progress follows basis rows even when several of them map
+    // to the same classical word.
+    let otherShots = shots;
+    for (const row of rows) {
+      otherShots -= row.count;
+      if ((++done & 255) === 0) report(done);
+    }
+    report(done,true);
     return {rows, measurements, measurementOutcomes:histogram?.size, mostFrequent,
             bloch, shots, outcomes, otherShots, mode, inferenceMs, projected, amplitudes,
             distribution:{decoder,wire,readBits,prefix},
