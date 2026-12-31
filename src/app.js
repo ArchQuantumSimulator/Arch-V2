@@ -230,7 +230,7 @@ function activate(item, initial = false) {
   previous = active;
   active = item;
   candidate = null;
-  $("active").innerHTML = icon("chip") + escapeHTML(active.pack.label);
+  $("active").textContent = active.pack.label;
   if (!initial) {
     const ok = store("weights",active.pack === window.archDefault ? null : active.pack);
     if (!ok) store("weights", null);
@@ -351,9 +351,11 @@ function drawResult() {
   if (["count","classical"].includes($("metric").value)) {
     $("metric").value = result.measurements ? "classical" : "count";
   }
-  const {projected} = result;
-  $("engine").textContent = "Neural · direct projection";
+  const {projected,amplitudes} = result;
+  $("engine").textContent = projected ? "Neural · direct projection" : "Neural · gate operators";
   $("engine").title = [
+    number(result.bloch.length-projected-amplitudes)+" wires use single-wire gate sweeps.",
+    number(amplitudes)+" wires use complete group amplitudes.",
     number(projected)+" wires use direct neural spinor projection.",
     "Every bit uses the full neural prefix decoder.",
   ].join(" ");
@@ -437,8 +439,23 @@ $("expand").onclick = () => {
   const large = document.querySelector(".diagram").classList.toggle("expanded");
   $("expand").innerHTML = icon(large ? "close" : "expand");
 };
-new ResizeObserver(() => { redraw(); if (result && !$("simPage").hidden) drawChart(result); })
-  .observe($("diagram"));
+let lastDiagramW = -1, lastDiagramH = -1, diagramScrollFrame = 0;
+new ResizeObserver(() => {
+  const el = $("diagram");
+  if (el.clientWidth !== lastDiagramW || el.clientHeight !== lastDiagramH) {
+    lastDiagramW = el.clientWidth;
+    lastDiagramH = el.clientHeight;
+    redraw();
+  }
+  if (result && !$("simPage").hidden) drawChart(result);
+}).observe($("diagram"));
+$("diagram").addEventListener("scroll", () => {
+  if (!program || program.ops.length <= 2500 || diagramScrollFrame) return;
+  diagramScrollFrame = requestAnimationFrame(() => {
+    diagramScrollFrame = 0;
+    redraw();
+  });
+}, {passive:true});
 function pointToSource(e) {
   const gate = e.target.closest("[data-index]");
   if (!gate || !program) return;
@@ -474,13 +491,17 @@ $("sphere").onkeydown = e => {
 };
 
 const source = $("source");
-function syncScroll() {
-  $("lines").style.transform = `translateY(${-source.scrollTop}px)`;
-  $("code").style.transform = `translate(${-source.scrollLeft}px,${-source.scrollTop}px)`;
-}
 function cursor() {
-  const prefix = source.value.slice(0,source.selectionStart);
-  $("cursor").textContent = `Ln ${prefix.split("\n").length}, Col ${prefix.length-prefix.lastIndexOf("\n")}`;
+  const text = source.value, end = source.selectionStart;
+  let line = 1, start = 0;
+  while (start < end) {
+    const next = text.indexOf("\n", start);
+    if (next < 0 || next >= end) break;
+    start = next + 1;
+    line++;
+  }
+  const label = `Ln ${line}, Col ${end - start + 1}`;
+  if ($("cursor").textContent !== label) $("cursor").textContent = label;
 }
 function preview() {
   clearTimeout(previewTimer);
@@ -490,7 +511,7 @@ function preview() {
     program = QASM.parse(source.value);
     $("version").textContent = program.version + ".0";
     $("summary").innerHTML = `<span>${number(program.n)} qubit${program.n === 1 ? "" : "s"}</span><i></i><span>${number(program.ops.length)} gates</span>`;
-    $("valid").innerHTML = icon("check")+"Valid circuit";
+    $("valid").textContent = "Valid circuit";
     const wire = +$("wire").value;
     $("wire").innerHTML = program.labels.map((s,i) => `<option value="${i}">${s}</option>`).join("");
     $("wire").value = wire < program.n ? wire : 0;
@@ -508,12 +529,9 @@ function preview() {
   $("add").disabled = !program;
   redraw();
 }
-source.onscroll = syncScroll;
 source.oninput = () => {
   cancel();
   clearResult("Source changed");
-  highlight(source.value);
-  syncScroll();
   cursor();
   clearTimeout(previewTimer);
   previewTimer = setTimeout(() => { preview(); saveDraft(); },160);
@@ -531,9 +549,7 @@ function setSource(name, text, auto = true) {
   $("wire").value = 0;
   zoom = 1;
   $("zoom").textContent = "100%";
-  highlight(text);
   cursor();
-  syncScroll();
   preview();
   saveDraft();
   if (auto) run();

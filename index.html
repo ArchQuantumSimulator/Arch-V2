@@ -18,11 +18,11 @@
 </head>
 <body>
   <header>
-    <div class="brand"><img src="src/arch.svg" alt="" width="36" height="36">Arch <span>V2</span></div>
+    <div class="brand">Arch <span>V2</span></div>
     <nav aria-label="Workspace">
-      <button id="simTab" data-icon="circuit" aria-current="page">Simulator</button>
-      <button id="weightsTab" data-icon="layers">Weights</button>
-      <button id="historyTab" data-icon="history">History</button>
+      <button id="simTab" aria-current="page">Simulator</button>
+      <button id="weightsTab">Weights</button>
+      <button id="historyTab">History</button>
     </nav>
     <span class="spacer"></span>
     <span id="online" class="status"><i></i>Local engine</span>
@@ -49,18 +49,14 @@
       <div class="workspace">
         <section class="panel editor">
           <div class="panel-head">
-            <h2 data-icon="code">OpenQASM <small id="version">3.0</small></h2>
+            <h2>OpenQASM <small id="version">3.0</small></h2>
             <span class="spacer"></span>
             <button class="icon" id="add" data-icon="plus" title="Insert gate"></button>
             <button class="icon" id="open" data-icon="folder" title="Open QASM file"></button>
             <button class="icon" id="save" data-icon="download" title="Save QASM file"></button>
             <input type="file" id="qasmFile" accept=".qasm,.qasm3,.txt" hidden>
           </div>
-          <div class="edit-area">
-            <pre id="lines" aria-hidden="true"></pre>
-            <pre id="code" aria-hidden="true"></pre>
-            <textarea id="source" aria-label="OpenQASM source" wrap="off" autocapitalize="off" spellcheck="false" autocomplete="off" autocorrect="off"></textarea>
-          </div>
+          <textarea id="source" aria-label="OpenQASM source" wrap="off" autocapitalize="off" spellcheck="false" autocomplete="off" autocorrect="off"></textarea>
           <div class="edit-status">
             <span id="valid" aria-live="polite"></span>
             <span id="cursor"></span>
@@ -69,7 +65,7 @@
 
         <section class="panel diagram">
           <div class="panel-head">
-            <h2 data-icon="circuit">Circuit diagram</h2>
+            <h2>Circuit diagram</h2>
             <span class="spacer"></span>
             <button id="zoomOut" class="icon" data-icon="minus" title="Zoom out"></button>
             <button id="zoom" title="Reset zoom">100%</button>
@@ -98,7 +94,7 @@
 
         <section class="panel distribution">
           <div class="panel-head">
-            <h2 data-icon="bars">Distribution</h2>
+            <h2>Distribution</h2>
             <span class="spacer"></span>
             <select id="metric" aria-label="Distribution metric">
               <option value="count">Shots</option>
@@ -123,7 +119,7 @@
 
         <section class="panel bloch">
           <div class="panel-head">
-            <h2 data-icon="globe">Bloch estimate</h2>
+            <h2>Bloch estimate</h2>
             <span class="spacer"></span>
             <select id="wire" aria-label="Bloch sphere qubit"></select>
           </div>
@@ -151,7 +147,7 @@
       </div>
       <div id="weightsInfo" aria-live="polite"></div>
       <section class="panel guide">
-        <h2 data-icon="code">Update after training</h2>
+        <h2>Update after training</h2>
         <p>Run the converter in the Arch V2 folder with the Python environment you use for training.</p>
         <pre>python export_weights.py /path/to/last.pt</pre>
         <p>Import <strong>last.arch.json</strong> here. Check its gate error and training step, then activate it. To publish a new default, use <code>--bundle</code> and reload the page.</p>

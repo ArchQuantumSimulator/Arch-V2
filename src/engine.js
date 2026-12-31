@@ -362,15 +362,24 @@ function continueShots({decoder,prefix,wire}) {
   const batch = prefix && acceleratedPrefix(prefix,4);
   const masses = batch && projectionKernel(decoder);
   const states = Array.from({length:batch ? 4 : 1}, () => ({
-    bits:new Array(wire.length), measure:measurementCursor({decoder,prefix},!!batch,masses)
+    bits:new Array(wire.length), valid:0, measure:measurementCursor({decoder,prefix},!!batch,masses)
   }));
   const logs = new Float64Array(8);
   return jobs => {
     const rows = [];
     for (let first = 0; first < jobs.length; first += states.length) {
       const count = Math.min(jobs.length-first,states.length);
-      for (let b=0; b<count; b++) Object.assign(states[b],jobs[first+b]);
-      for (let i = 0; i < wire.length; i++) {
+      let common = wire.length;
+      for (let b=0; b<count; b++) {
+        const s = states[b], job = jobs[first+b];
+        const limit = Math.min(s.valid,job.start.length);
+        let match = 0;
+        while (match < limit && s.bits[wire[match]] === +job.start[match]) match++;
+        if (match < common) common = match;
+        s.start = job.start; s.seed = job.seed; s.logP = job.logP;
+      }
+      for (let b=count; b<states.length; b++) states[b].valid = 0;
+      for (let i = common; i < wire.length; i++) {
         let previous = 0;
         for (let b=0; b<count; b++) {
           const s = states[b], prev = i && s.bits[wire[i-1]];
@@ -398,8 +407,9 @@ function continueShots({decoder,prefix,wire}) {
         }
       }
       for (let b=0; b<count; b++) {
-        const {bits,logP,start} = states[b];
-        rows.push({bits:bits.join(""),logP,decisions:wire.length-start.length});
+        const s = states[b];
+        s.valid = wire.length;
+        rows.push({bits:s.bits.join(""),logP:s.logP,decisions:wire.length-s.start.length});
       }
     }
     return rows;

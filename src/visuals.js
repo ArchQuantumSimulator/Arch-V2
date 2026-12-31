@@ -35,18 +35,6 @@ document.querySelectorAll("[data-icon]").forEach(el => {
   if (el.classList.contains("icon")) el.setAttribute("aria-label", el.title);
 });
 
-function highlight(source) {
-  const pattern = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("[^"\n]*")|\b(OPENQASM|include|qreg|creg|measure|barrier|gate|qubit|bit|let|const|uint|int|angle|float|for|in|ctrl|negctrl|inv|pow|reset|if|else)\b|(\b[A-Za-z_]\w*)|(\d+\.?\d*)|([^])/g;
-  let html = "";
-  for (const [str, comment, string, keyword, name, num] of source.matchAll(pattern)) {
-    const type = comment ? "comment" : string ? "string" : keyword ? "keyword" :
-      name && QASM.specs.has(name.toUpperCase()) ? "op" : num || name === "pi" ? "num" : "";
-    const text = escapeHTML(str);
-    html += type ? `<span class="${type}">${text}</span>` : text;
-  }
-  $("code").innerHTML = html + "\n";
-  $("lines").textContent = source.split("\n").map((_, i) => i+1).join("\n");
-}
 function angleLabel(x) {
   const y = x/Math.PI;
   if (Math.abs(y) < 1e-10) return "0";
@@ -70,7 +58,12 @@ function drawCircuit(program, zoom) {
   const w = Math.max(left + right + gap*(depth+1), el.clientWidth);
   const h = Math.max(n*height+12, el.clientHeight);
   const y = i => h/2 + (i - (n-1)/2) * height;
-  const x = layer => left + layer * (w-left-right)/(depth+1);
+  const stepX = (w-left-right)/(depth+1);
+  const x = layer => left + layer * stepX;
+  const windowed = ops.length > 2500;
+  const viewW = el.clientWidth || 1200;
+  const minX = windowed ? el.scrollLeft/zoom - 200 : -Infinity;
+  const maxX = windowed ? (el.scrollLeft+viewW)/zoom + 200 : Infinity;
   let svg = `<svg viewBox="0 0 ${w} ${h}" width="${w*zoom}" height="${h*zoom}" xmlns="http://www.w3.org/2000/svg">`;
   for (let i = 0; i < n; i++) {
     svg += `<g transform="translate(0,${y(i)})">
@@ -88,12 +81,15 @@ function drawCircuit(program, zoom) {
     return `<g transform="translate(0,${y(index)})"><rect x="${-width/2}" y="-19" width="${width}" height="38" rx="7"/>
       <text y="${arg ? -1 : 5}">${label}</text>${arg ? `<text class="angle" y="13">${arg}</text>` : ""}</g>`;
   }
-  for (const [i, op] of ops.entries()) {
-    const {qs, name, params, layer} = op;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    const gx = x(op.layer);
+    if (gx < minX || gx > maxX) continue;
+    const {qs, name, params} = op;
     const color = name.startsWith("C") ? "blue" : name === "RX" ? "pink" :
       name === "RY" ? "mint" : name === "RZ" ? "gold" : "violet";
     const title = `${name}${params.length ? "("+params.join(", ")+")" : ""}  ${qs.map(j => labels[j]).join(", ")} · Line ${op.line}`;
-    svg += `<g transform="translate(${x(layer)},0)" data-index="${i}" class="gate ${color}" tabindex="0" role="button" aria-label="${title}"><title>${title}</title>`;
+    svg += `<g transform="translate(${gx},0)" data-index="${i}" class="gate ${color}" tabindex="0" role="button" aria-label="${title}"><title>${title}</title>`;
     if (qs.length > 1) svg += `<path d="M0 ${y(Math.min(...qs))}V${y(Math.max(...qs))}"/>`;
     for (const [k, q] of qs.entries()) {
       if (name.endsWith("SWAP") && k >= qs.length-2) {
@@ -167,39 +163,17 @@ function drawSphere(result) {
   const axis = result.bloch[Number($("wire").value) || 0];
   const co = Math.cos(azimuth), si = Math.sin(azimuth), ct = Math.cos(tilt), st = Math.sin(tilt);
   const project = ([x,y,z]) => [100*(x*co - y*si), 100*((x*si+y*co)*st - z*ct), (x*si+y*co)*ct+z*st];
-  let back = "", front = "";
-  function curve(fn) {
-    let last;
-    for (let i = 0; i <= 96; i++) {
-      const [x,y,z] = project(fn(i*Math.PI/48));
-      const pair = x.toFixed(2)+" "+y.toFixed(2);
-      if (last) {
-        if (z > 0) front += "M"+last+"L"+pair;
-        else back += "M"+last+"L"+pair;
-      }
-      last = pair;
-    }
-  }
-  for (let i = -5; i <= 5; i++) {
-    const a = i*Math.PI/12, r = Math.cos(a);
-    curve(t => [r*Math.cos(t),r*Math.sin(t),Math.sin(a)]);
-  }
-  for (let i = 0; i < 10; i++) {
-    const a = i*Math.PI/10;
-    curve(t => [Math.cos(t)*Math.cos(a),Math.cos(t)*Math.sin(a),Math.sin(t)]);
-  }
   const [vx,vy] = project(axis);
   const [fx,fy] = project([axis[0],axis[1],0]);
   let svg = `<svg viewBox="-152 -132 304 264" role="img" aria-label="Bloch vector">
-    <defs><radialGradient id="orb" cx=".36" cy=".28" r=".76">
-      <stop stop-color="var(--orb-light)"/><stop offset=".85" stop-color="var(--orb-dark)"/>
-      <stop offset="1" stop-color="var(--orb-edge)"/></radialGradient></defs>
-    <circle r="100" fill="url(#orb)" stroke="var(--mesh)" stroke-width="1.5"/>
-    <g fill="none" stroke="var(--mesh)"><path d="${back}" opacity=".25"/><path d="${front}" opacity=".7"/></g>`;
+    <circle r="100" fill="none" stroke="var(--wire)"/> `;
+  // Each coordinate plane projects to an ellipse normal to its projected axis.
   [[1,0,0],[0,1,0],[0,0,1]].forEach((v,i) => {
-    const [x,y] = project(v), name = "XYZ"[i];
+    const [x,y,z] = project(v), name = "XYZ"[i];
     const labelScale = 118/Math.max(1,Math.hypot(x,y));
-    svg += `<path d="M${-1.13*x} ${-1.13*y}L${1.13*x} ${1.13*y}" stroke="var(--axis)" stroke-dasharray="4 3"/>
+    const radius = 100*Math.abs(z);
+    svg += `<ellipse rx="${radius}" ry="100" transform="rotate(${Math.atan2(y,x)*180/Math.PI})" fill="none" stroke="var(--edge)"/>
+      <path d="M${-1.13*x} ${-1.13*y}L${1.13*x} ${1.13*y}" stroke="var(--axis)" stroke-dasharray="4 3"/>
       <text x="${labelScale*x}" y="${labelScale*y+5}">${name}</text>`;
   });
   svg += `<circle r="3" fill="var(--text)"/>
