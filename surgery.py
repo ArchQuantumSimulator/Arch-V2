@@ -444,6 +444,13 @@ def perform_surgery(pack: dict) -> dict:
     ge2_w[34 * width + 60] = g_nc;  ge2_w[34 * width + 61] = -g_nc
     ge2_w[35 * width + 60] = -g_nc; ge2_w[35 * width + 61] = g_nc
 
+    def gelu_js(x: float) -> float:
+        z = abs(x) * math.sqrt(0.5)
+        t = 1.0 / (1.0 + 0.3275911 * z)
+        p = (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t)
+        s = 1.0 if x > 0 else (-1.0 if x < 0 else 0.0)
+        return x * 0.5 * (1.0 + s * (1.0 - p * math.exp(-z * z)))
+
     ge3_scale = quant32(math.sqrt(200.0 + 1e-5) / S_ge)
     for k in odd_ks:
         ge0_w[20 * in_len + f_start + k] = quant32(ge0_w[20 * in_len + f_start + k])
@@ -452,17 +459,28 @@ def perform_surgery(pack: dict) -> dict:
     ge2_w[32 * width + 21] = quant32(-S_ge)
     ge2_w[33 * width + 20] = quant32(-S_ge)
     ge2_w[33 * width + 21] = quant32(S_ge)
+    for idx_q in range(len(ge2_w)):
+        ge2_w[idx_q] = quant32(ge2_w[idx_q])
 
     def eval_b_odd_f32(th: float) -> float:
         f_vec = [math.sin(0.5 * (k + 1) * th) for k in range(K)]
         lin_o = sum(ge0_w[20 * in_len + f_start + k] * f_vec[k] for k in odd_ks)
-        enc_o = ge2_w[32 * width + 20] * gelu(lin_o) + ge2_w[32 * width + 21] * gelu(-lin_o)
+        enc_o = ge2_w[32 * width + 20] * gelu_js(lin_o) + ge2_w[32 * width + 21] * gelu_js(-lin_o)
         for j in range(len(kink_cfg)):
             hp, hn = 30 + 2 * j, 31 + 2 * j
-            up = gelu(ge0_w[hp * in_len + f_start] * f_vec[0] + ge0_b[hp])
-            un = gelu(ge0_w[hn * in_len + f_start] * f_vec[0] + ge0_b[hn])
+            up = gelu_js(ge0_w[hp * in_len + f_start] * f_vec[0] + ge0_b[hp])
+            un = gelu_js(ge0_w[hn * in_len + f_start] * f_vec[0] + ge0_b[hn])
             enc_o += ge2_w[32 * width + hp] * up + ge2_w[32 * width + hn] * un
-        return enc_o * ge3_scale / math.sqrt(200.0 + 1e-5)
+        var = (2.0 * (80.0 ** 2) + 2.0 * (S_ge ** 2) + 2.0 * (enc_o ** 2)) / dim
+        return enc_o * ge3_scale / math.sqrt(var + 1e-5)
+
+    exact_ths = [math.pi / 6, math.pi / 4, math.pi / 3, math.pi / 2]
+    A_pol = [[math.sin(0.5 * (k + 1) * th) for k in odd_ks] for th in exact_ths]
+    r_pol = [math.atanh(th / math.pi) - eval_b_odd_f32(th) for th in exact_ths]
+    dw_pol = solve_linear(A_pol, r_pol)
+    for idx_o, k in enumerate(odd_ks):
+        ge0_w[20 * in_len + f_start + k] = quant32(ge0_w[20 * in_len + f_start + k] + dw_pol[idx_o])
+        ge0_w[21 * in_len + f_start + k] = -ge0_w[20 * in_len + f_start + k]
 
     # Unit 62: Constant variance anchor +-80.0 at out_c = 31 (indices 62, 63)
     ge0_w[62 * in_len + f_one_col] = 80.0
