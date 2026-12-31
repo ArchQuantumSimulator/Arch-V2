@@ -185,63 +185,63 @@ def solve_linear(A: list[list[float]], b: list[float]) -> list[float]:
 
 
 def fit_atanh_angle(K: int) -> tuple[list[float], list[tuple[float, float]], list[float]]:
-    """Fit b(theta) so pi * tanh(b(theta)) == theta across [-pi, pi].
+    """Fit odd function b_odd(theta) on [-pi, pi] so pi * tanh(b_odd(theta)) == theta.
 
-    Uses K Fourier sine harmonics sin(k*theta/2) plus 13 odd GELU kink pairs on sin(theta/2).
+    Uses the 4 odd Fourier sine harmonics sin((2m+1)*theta/2) plus 15 odd GELU kink pairs
+    on sin(theta/2) (all odd functions of sin(theta/2), flipped by sign(cos(theta/2)) for
+    exact 2*pi-periodicity without collinearity between even and odd harmonics).
     """
-    thresholds = [
-        (0.12, 8.0), (0.24, 8.0), (0.36, 8.0), (0.48, 8.0), (0.60, 8.0),
-        (0.70, 9.0), (0.79, 10.0), (0.86, 12.0), (0.915, 16.0),
-        (0.955, 22.0), (0.980, 32.0), (0.993, 48.0), (0.9985, 64.0),
-    ]
-    pts = [(-0.985 + 1.97 * i / 999) * math.pi for i in range(1000)]
+    odd_ks = [0, 2, 4, 6]
+    n_kinks = 15
+    p_knots = [1.0 - 0.62 * ((1.0 - j / n_kinks) ** 1.5) for j in range(n_kinks)]
+    s_knots = [math.sin(0.5 * math.pi * p) for p in p_knots] + [1.0]
+    kink_cfg: list[tuple[float, float]] = []
+    for j in range(n_kinks):
+        sc_f = quant32(1.8 / (s_knots[j + 1] - s_knots[j]))
+        b_f = quant32(-sc_f * s_knots[j])
+        kink_cfg.append((b_f, sc_f))
+
+    n_grid = 3000
+    pts = [math.pi * (2.0 * (i + 0.5) / n_grid - 1.0) * 0.9992 for i in range(n_grid)]
     specials = [
         0.11, 0.12, 0.2, 0.27, 0.3, 0.37, 0.43,
-        math.pi / 6, math.pi / 4, math.pi / 3, math.pi / 2,
-        2 * math.pi / 3, 3 * math.pi / 4, 1.1, 1.23,
+        math.pi / 12, math.pi / 8, math.pi / 6, math.pi / 4, math.pi / 3,
+        3 * math.pi / 8, math.pi / 2, 2 * math.pi / 3, 3 * math.pi / 4, 5 * math.pi / 6,
+        1.1, 1.23,
     ]
     for s in specials:
         pts.extend([s, -s])
-    pts.extend([math.pi, -math.pi])
 
-    def eval_feats(th: float) -> list[float]:
+    def eval_odd_feats(th: float) -> list[float]:
         sh = math.sin(0.5 * th)
-        out = [math.sin(0.5 * k * th) for k in range(1, K + 1)]
-        for t, sc in thresholds:
-            out.append(gelu(sc * (sh - t)) - gelu(sc * (-sh - t)))
+        out = [math.sin(0.5 * (k + 1) * th) for k in odd_ks]
+        for b_f, sc_f in kink_cfg:
+            out.append((gelu(sc_f * sh + b_f) - gelu(-sc_f * sh + b_f)) / sc_f)
         return out
 
-    M = K + len(thresholds)
-    ATA = [[1e-8 if i == j else 0.0 for j in range(M)] for i in range(M)]
+    M = len(odd_ks) + n_kinks
+    ATA = [[1e-16 if i == j else 0.0 for j in range(M)] for i in range(M)]
     ATy = [0.0] * M
-    for th in pts[:1000]:
-        wt = (1.0 - (th / math.pi) ** 2) ** 2
-        ph = eval_feats(th)
-        y = math.atanh(th / math.pi)
+    for idx, th in enumerate(pts):
+        ph = eval_odd_feats(th)
+        tb = math.atanh(th / math.pi)
+        dth = math.pi / (math.cosh(tb) ** 2)
+        wt = (500.0 if idx >= n_grid else 1.0) * (dth * dth)
         for i in range(M):
-            ATy[i] += wt * ph[i] * y
+            ATy[i] += wt * ph[i] * tb
             for j in range(M):
                 ATA[i][j] += wt * ph[i] * ph[j]
     w = solve_linear(ATA, ATy)
 
     for _ in range(12):
-        JTJ = [[1e-2 if i == j else 0.0 for j in range(M)] for i in range(M)]
+        JTJ = [[1e-16 if i == j else 0.0 for j in range(M)] for i in range(M)]
         JTr = [0.0] * M
         for idx, th in enumerate(pts):
-            ph = eval_feats(th)
-            bh = max(-14.0, min(14.0, sum(wi * pi for wi, pi in zip(w, ph))))
-            if abs(th) >= math.pi - 1e-12:
-                target_b = math.copysign(9.5, th)
-                wt = 20.0
-                err = target_b - bh
-                for i in range(M):
-                    JTr[i] += wt * ph[i] * err
-                    for j in range(M):
-                        JTJ[i][j] += wt * ph[i] * ph[j]
-                continue
-            wt = 300.0 if idx >= 1000 else 1.0
+            ph = eval_odd_feats(th)
+            bh = sum(wi * pi for wi, pi in zip(w, ph))
             th_hat = math.pi * math.tanh(bh)
             deriv = math.pi / (math.cosh(bh) ** 2)
+            wt = 500.0 if idx >= n_grid else (1.0 + 4.0 * (abs(th) / math.pi) ** 4)
             err = th - th_hat
             for i in range(M):
                 gi = deriv * ph[i]
@@ -249,10 +249,13 @@ def fit_atanh_angle(K: int) -> tuple[list[float], list[tuple[float, float]], lis
                 for j in range(M):
                     JTJ[i][j] += wt * gi * deriv * ph[j]
         dw = solve_linear(JTJ, JTr)
-        w = [wi + dwi for wi, dwi in zip(w, dw)]
+        w = [wi + 0.6 * dwi for wi, dwi in zip(w, dw)]
 
-    w = [quant32(x) for x in w]
-    return w[:K], thresholds, w[K:]
+    w_fourier = [0.0] * K
+    for idx_o, k in enumerate(odd_ks):
+        w_fourier[k] = quant32(w[idx_o])
+    w_kinks = [quant32(w[len(odd_ks) + j] / kink_cfg[j][1]) for j in range(n_kinks)]
+    return w_fourier, kink_cfg, w_kinks
 
 
 def zero_layer(net: dict, key: str, rows: int, cols: int | None = None) -> tuple[list[float], list[float]]:
@@ -406,10 +409,9 @@ def perform_surgery(pack: dict) -> dict:
     add_linear_pair(7, 7, [(6, 1.0)])                                   # v_7 = is_Y_pi
     add_linear_pair(8, 8, [(7, 1.0)])                                   # v_8 = fixed_Z_b
     add_linear_pair(9, 9, [(8, 1.0)])                                   # v_9 = fixed_X_b
-    # Unit pair 10 -> EVEN Fourier harmonics (k=2,4,6,8 -> f[1,3,5,7], inherently 2*pi-periodic!) -> out_c = 10:
-    even_ks = [1, 3, 5, 7]
+    # Unit pair 10 -> ODD Fourier harmonics (k=1,3,5,7 -> f[0,2,4,6]) -> out_c = 16 (b_odd):
     odd_ks = [0, 2, 4, 6]
-    add_linear_pair(10, 10, [(f_start + k, w_fourier[k]) for k in even_ks])
+    add_linear_pair(10, 16, [(f_start + k, w_fourier[k]) for k in odd_ks])
     add_linear_pair(11, 11, [(9, 1.0)])                                 # v_11 = is_U
     add_linear_pair(12, 12, [(10, 1.0)])                                # v_12 = is_CX
     add_linear_pair(13, 13, [(11, 1.0)])                                # v_13 = is_CZ
@@ -417,17 +419,14 @@ def perform_surgery(pack: dict) -> dict:
     add_linear_pair(15, 15, [(u2_start + 6, 0.5), (u2_start + 11, 0.5), (u2_start + 14, 0.5),
                              (u2_start + 15, 0.4), (u2_start + 22, 0.6), (u2_start + 31, 0.6), (12, 1.0)])  # v_15 = u2 mix + is_CH
 
-    # Unit pair 29 (h=58,59) -> ODD Fourier harmonics (k=1,3,5,7 -> f[0,2,4,6]) -> out_c = 16 (b_odd):
-    add_linear_pair(29, 16, [(f_start + k, w_fourier[k]) for k in odd_ks])
-
-    # Units 32..57: 13 odd GELU kink pairs contributing to out_c = 16 (b_odd):
-    for j, ((thresh, sc), wk) in enumerate(zip(kink_cfg, w_kinks)):
-        hp = 32 + 2 * j
+    # Units 30..59: 15 odd GELU kink pairs contributing to out_c = 16 (b_odd):
+    for j, ((b_f, sc_f), wk) in enumerate(zip(kink_cfg, w_kinks)):
+        hp = 30 + 2 * j
         hn = hp + 1
-        ge0_w[hp * in_len + f_start + 0] = quant32(sc)
-        ge0_b[hp] = quant32(-sc * thresh)
-        ge0_w[hn * in_len + f_start + 0] = quant32(-sc)
-        ge0_b[hn] = quant32(-sc * thresh)
+        ge0_w[hp * in_len + f_start + 0] = sc_f
+        ge0_b[hp] = b_f
+        ge0_w[hn * in_len + f_start + 0] = -sc_f
+        ge0_b[hn] = b_f
         g = quant32(S_ge * wk)
         ge2_w[32 * width + hp] += g
         ge2_w[32 * width + hn] -= g
@@ -445,30 +444,25 @@ def perform_surgery(pack: dict) -> dict:
     ge2_w[34 * width + 60] = g_nc;  ge2_w[34 * width + 61] = -g_nc
     ge2_w[35 * width + 60] = -g_nc; ge2_w[35 * width + 61] = g_nc
 
-    # Exact float32 end-to-end polish on pi/6, pi/4, pi/3, pi/2 across b_even (c=10) + b_odd (c=16):
     ge3_scale = quant32(math.sqrt(200.0 + 1e-5) / S_ge)
-    for idx_u, ks_list, oc in ((20, even_ks, 10), (58, odd_ks, 16)):
-        for k in ks_list:
-            ge0_w[idx_u * in_len + f_start + k] = quant32(ge0_w[idx_u * in_len + f_start + k])
-            ge0_w[(idx_u + 1) * in_len + f_start + k] = -ge0_w[idx_u * in_len + f_start + k]
-        ge2_w[(2 * oc) * width + idx_u] = quant32(S_ge)
-        ge2_w[(2 * oc) * width + idx_u + 1] = quant32(-S_ge)
-        ge2_w[(2 * oc + 1) * width + idx_u] = quant32(-S_ge)
-        ge2_w[(2 * oc + 1) * width + idx_u + 1] = quant32(S_ge)
+    for k in odd_ks:
+        ge0_w[20 * in_len + f_start + k] = quant32(ge0_w[20 * in_len + f_start + k])
+        ge0_w[21 * in_len + f_start + k] = -ge0_w[20 * in_len + f_start + k]
+    ge2_w[32 * width + 20] = quant32(S_ge)
+    ge2_w[32 * width + 21] = quant32(-S_ge)
+    ge2_w[33 * width + 20] = quant32(-S_ge)
+    ge2_w[33 * width + 21] = quant32(S_ge)
 
-    def eval_b_total_f32(th: float) -> tuple[float, float]:
+    def eval_b_odd_f32(th: float) -> float:
         f_vec = [math.sin(0.5 * (k + 1) * th) for k in range(K)]
-        lin_e = sum(ge0_w[20 * in_len + f_start + k] * f_vec[k] for k in even_ks)
-        enc_e = ge2_w[20 * width + 20] * gelu(lin_e) + ge2_w[20 * width + 21] * gelu(-lin_e)
-        lin_o = sum(ge0_w[58 * in_len + f_start + k] * f_vec[k] for k in odd_ks)
-        enc_o = ge2_w[32 * width + 58] * gelu(lin_o) + ge2_w[32 * width + 59] * gelu(-lin_o)
+        lin_o = sum(ge0_w[20 * in_len + f_start + k] * f_vec[k] for k in odd_ks)
+        enc_o = ge2_w[32 * width + 20] * gelu(lin_o) + ge2_w[32 * width + 21] * gelu(-lin_o)
         for j in range(len(kink_cfg)):
-            hp, hn = 32 + 2 * j, 33 + 2 * j
+            hp, hn = 30 + 2 * j, 31 + 2 * j
             up = gelu(ge0_w[hp * in_len + f_start] * f_vec[0] + ge0_b[hp])
             un = gelu(ge0_w[hn * in_len + f_start] * f_vec[0] + ge0_b[hn])
             enc_o += ge2_w[32 * width + hp] * up + ge2_w[32 * width + hn] * un
-        fac = ge3_scale / math.sqrt(200.0 + 1e-5)
-        return enc_e * fac, enc_o * fac
+        return enc_o * ge3_scale / math.sqrt(200.0 + 1e-5)
 
     # Unit 62: Constant variance anchor +-80.0 at out_c = 31 (indices 62, 63)
     ge0_w[62 * in_len + f_one_col] = 80.0
@@ -478,10 +472,10 @@ def perform_surgery(pack: dict) -> dict:
     net["gate_enc.0"] = {"weight": pack_f32(ge0_w), "bias": pack_f32(ge0_b)}
     net["gate_enc.2"] = {"weight": pack_f32(ge2_w), "bias": pack_f32(ge2_b)}
     ge3_w = [ge3_scale if c < 62 else 0.0 for c in range(dim)]
-    be_pi3, bo_pi3 = eval_b_total_f32(math.pi / 3)
-    ge3_adj = quant32(ge3_scale * (math.atanh(1.0 / 3.0) / (be_pi3 + bo_pi3)))
-    for idx_adj in (20, 21, 32, 33):
-        ge3_w[idx_adj] = ge3_adj
+    bo_pi3 = eval_b_odd_f32(math.pi / 3)
+    ge3_adj = quant32(ge3_scale * (math.atanh(1.0 / 3.0) / bo_pi3))
+    ge3_w[32] = ge3_adj
+    ge3_w[33] = ge3_adj
     net["gate_enc.3"] = {"weight": pack_f32(ge3_w), "bias": pack_f32([0.0] * dim)}
 
     # -------------------------------------------------------------------------
@@ -611,11 +605,11 @@ def perform_surgery(pack: dict) -> dict:
     u_Ypi = op1_linear(7)      # is_Y_pi
     u_Zf = op1_linear(8)       # fixed_Z_b (S, SDG, T, TDG)
     u_Xf = op1_linear(9)       # fixed_X_b (SX, SXDG)
-    # 2*pi-periodic continuous angle b = b_even (c=10) + (1 - 2*is_neg_cos (c=17)) * b_odd (c=16):
-    g_Zp_e = op1_gated(2, 10, 0.02);  g_Zp_o = op1_gated(2, 16, 0.02);  g_Zp_n = op1_gated2(2, 17, 16, 0.02)
-    g_Xp_e = op1_gated(3, 10, 0.02);  g_Xp_o = op1_gated(3, 16, 0.02);  g_Xp_n = op1_gated2(3, 17, 16, 0.02)
-    g_Yp_e = op1_gated(4, 10, 0.02);  g_Yp_o = op1_gated(4, 16, 0.02);  g_Yp_n = op1_gated2(4, 17, 16, 0.02)
-    g_Up_e = op1_gated(11, 10, 0.02); g_Up_o = op1_gated(11, 16, 0.02); g_Up_n = op1_gated2(11, 17, 16, 0.02)
+    # 2*pi-periodic continuous angle b = (1 - 2*is_neg_cos (c=17)) * b_odd (c=16), |b_odd| <= 4.0:
+    g_Zp_o = op1_gated(2, 16, 0.25);  g_Zp_n = op1_gated2(2, 17, 16, 0.25)
+    g_Xp_o = op1_gated(3, 16, 0.25);  g_Xp_n = op1_gated2(3, 17, 16, 0.25)
+    g_Yp_o = op1_gated(4, 16, 0.25);  g_Yp_n = op1_gated2(4, 17, 16, 0.25)
+    g_Up_o = op1_gated(11, 16, 0.25); g_Up_n = op1_gated2(11, 17, 16, 0.25)
     g_Hd = op1_gated(0, 1, 0.5)    # is_H * (u1[0] - u1[2])
     assert u_cursor <= width, f"op_1q overflow: {u_cursor}"
 
@@ -632,10 +626,8 @@ def perform_surgery(pack: dict) -> dict:
         c, t = PAIRS_CH[pair_idx]
         emit1_pair(dim + 32 + c, dim + 32 + t, u_pair[0], u_pair[1], b_coeff, True)
 
-    def add_rot1_gated(pair_idx: int, g_e: tuple[int, int, float],
-                       g_o: tuple[int, int, float], g_n: tuple[int, int, float]) -> None:
+    def add_rot1_gated(pair_idx: int, g_o: tuple[int, int, float], g_n: tuple[int, int, float]) -> None:
         c, t = PAIRS_CH[pair_idx]
-        emit1_pair(dim + 32 + c, dim + 32 + t, g_e[0], g_e[1], g_e[2], True)
         emit1_pair(dim + 32 + c, dim + 32 + t, g_o[0], g_o[1], g_o[2], True)
         emit1_pair(dim + 32 + c, dim + 32 + t, g_n[0], g_n[1], -2.0 * g_n[2], True)
 
@@ -652,19 +644,19 @@ def perform_surgery(pack: dict) -> dict:
     for p_idx in (1, 7, 10):
         add_rot1_linear(p_idx, u_Zpi, 18.0)
         add_rot1_linear(p_idx, u_Zf, 1.0)
-        add_rot1_gated(p_idx, g_Zp_e, g_Zp_o, g_Zp_n)
+        add_rot1_gated(p_idx, g_Zp_o, g_Zp_n)
 
     # 3. X-axis gates (X, SX, SXDG, RX) -> rotate P2; X also toggles P4 and P12:
     add_rot1_linear(2, u_Xpi, 18.0)
     add_rot1_linear(2, u_Xf, 1.0)
-    add_rot1_gated(2, g_Xp_e, g_Xp_o, g_Xp_n)
+    add_rot1_gated(2, g_Xp_o, g_Xp_n)
     add_toggle1(4, u_Xpi)
     add_toggle1(12, u_Xpi)
 
     # 4. Y-axis gates (Y, RY, U_theta) -> rotate P3:
     add_rot1_linear(3, u_Ypi, 18.0)
-    add_rot1_gated(3, g_Yp_e, g_Yp_o, g_Yp_n)
-    add_rot1_gated(3, g_Up_e, g_Up_o, g_Up_n)
+    add_rot1_gated(3, g_Yp_o, g_Yp_n)
+    add_rot1_gated(3, g_Up_o, g_Up_n)
 
     net["op_1q.0"] = {"weight": pack_f32(op1_0w), "bias": pack_f32(op1_0b)}
     net["op_1q.2"] = {"weight": pack_f32(op1_2w), "bias": pack_f32(op1_2b)}
@@ -1206,36 +1198,44 @@ def perform_surgery(pack: dict) -> dict:
         fc1_2[hp * dim + ch_p] = 0.5
         fc1_2[hn * dim + ch_p] = -0.5
         emit_fc_pair(fc2_2, ch_p, ch_t, hp, hn, -2.0)
-    # ch 60 <- I_obf_wire = step(#CX_tgt + #CZ + 10*Y_8, 5.3, 5.7)
-    add_step_diff(h2_cur, fc1_2, fc2_2, 60, 61, [(32 + 17, 1.0), (25, 1.0), (32 + 16, 10.0)], 5.3, 5.7, +1.0)
-    # ch 62 <- S_phase = step(1 - X_10, 0.001, 0.003) + step(Y_10, 0.003, 0.007) + step(-Y_10, 0.003, 0.007)
-    #   Note: 1 - X_10 = 1*(ch30/anchor_norm) - ch18; add_step_diff takes lo, hi directly!
-    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(18, -1.0)], -0.9992, -0.9980, +1.0)
-    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 18, 1.0)], 0.0015, 0.0040, +1.0)
-    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 18, -1.0)], 0.0015, 0.0040, +1.0)
+    # ch 60 <- I_obf_wire in {0, 1, 2}: 2.0 iff (#CX_tgt + 10*Y_8 >= 1.5) AND (#CZ >= 3.5)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 60, 61, [(32 + 17, 1.0), (32 + 16, 10.0)], 1.3, 1.7, +1.0)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 60, 61, [(25, 1.0)], 3.3, 3.7, +1.0)
+    # ch 62 <- S_phase across BOTH Z_10 (RZ rotor) and Z_2 (RX rotor), threshold [0.0042, 0.0072]:
+    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(18, -1.0)], -0.9958, -0.9928, +1.0)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 18, 1.0)], 0.0042, 0.0072, +1.0)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 18, -1.0)], 0.0042, 0.0072, +1.0)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(2, -1.0)], -0.9958, -0.9928, +1.0)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 2, 1.0)], 0.0042, 0.0072, +1.0)
+    add_step_diff(h2_cur, fc1_2, fc2_2, 62, 63, [(32 + 2, -1.0)], 0.0042, 0.0072, +1.0)
+    assert h2_cur[0] <= width
     net["final_mixers.2.fc1"] = {"weight": pack_f32(fc1_2), "bias": pack_f32([0.0] * width)}
     net["final_mixers.2.fc2"] = {"weight": pack_f32(fc2_2), "bias": pack_f32([0.0] * dim)}
 
     fc1_3 = [0.0] * (width * dim)
     fc2_3 = [0.0] * (dim * width)
     h3_cur = [0]
-    def bilinear3(out_p: int, out_t: int, val_col: int, val_bias: float, gain: float, val_scale: float = 0.25) -> None:
+    def bilinear3(out_p: int, out_t: int, val_col: int, val_bias: float, gain: float, val_scale: float = 0.20) -> None:
         u_on, u_ref = h3_cur[0], h3_cur[0] + 1
         h3_cur[0] += 2
+        # Fires ONLY when ch 60 == 2.0 (+8 pre-GELU; <= -8 when ch 60 <= 1.0 -> exact 0.0):
         fc1_3[u_on * dim + 60] = 16.0
         fc1_3[u_ref * dim + 60] = 16.0
-        fc1_3[u_on * dim + 30] = (-8.0 + val_scale * val_bias) / anchor_norm
-        fc1_3[u_ref * dim + 30] = -8.0 / anchor_norm
+        fc1_3[u_on * dim + 30] = (-24.0 + val_scale * val_bias) / anchor_norm
+        fc1_3[u_ref * dim + 30] = -24.0 / anchor_norm
         fc1_3[u_on * dim + val_col] += val_scale
         emit_fc_pair(fc2_3, out_p, out_t, u_on, u_ref, gain / val_scale)
 
-    # When ch 60 (I_obf_wire) == 1: reset X_0 <- 0, Z_1 <- 0, Z_2 <- +1, then subtract 2 * I(2*ch60 + ch62 >= 2.5):
+    # When ch 60 == 2.0: reset X_0, Z_1, X_4, Y_5 <- 0 and Z_2 <- +1, then subtract 2 * I(10*ch60 + ch62 >= 20.5):
     bilinear3(0, 8, 0, 0.0, -1.0)
     bilinear3(1, 9, 1, 0.0, -1.0)
     bilinear3(32 + 1, 32 + 9, 32 + 1, 0.0, -1.0)
     bilinear3(2, 10, 2, -1.0, -1.0)
     bilinear3(32 + 2, 32 + 10, 32 + 2, 0.0, -1.0)
-    add_step_diff(h3_cur, fc1_3, fc2_3, 2, 10, [(60, 2.0), (62, 1.0)], 2.10, 2.25, -2.0)
+    bilinear3(4, 12, 4, 0.0, -1.0)
+    bilinear3(32 + 5, 32 + 13, 32 + 5, 0.0, -1.0)
+    add_step_diff(h3_cur, fc1_3, fc2_3, 2, 10, [(60, 10.0), (62, 1.0)], 20.35, 20.65, -2.0)
+    assert h3_cur[0] <= width
     net["final_mixers.3.fc1"] = {"weight": pack_f32(fc1_3), "bias": pack_f32([0.0] * width)}
     net["final_mixers.3.fc2"] = {"weight": pack_f32(fc2_3), "bias": pack_f32([0.0] * dim)}
 
